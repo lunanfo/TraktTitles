@@ -1859,6 +1859,71 @@ async function runOgUpNextTest() {
   assert.strictEqual(cards[0].textContent.replace(/\s+/g, ' ').trim(), '2x01 你好，科贝尔女士');
 }
 
+// Dashboard 的剧集卡把剧名放在 h3 外的 `.small-title` 链接里，集名仍在 h3 中。
+async function runOgDashboardShowLabelTest() {
+  const dom = new JSDOM(`<!doctype html><html lang="en"><body>
+    <article class="fanart-card framed">
+      <div class="titles">
+        <a class="titles-link small-title" href="/shows/war-2026">WAR</a>
+        <div class="title-wrapper">
+          <h3>
+            <a class="titles-link" href="/shows/war-2026/seasons/1/episodes/6"><span class="number">1x06</span></a>
+            <a class="titles-link" href="/shows/war-2026/seasons/1/episodes/6">The Simple Act of Paying Attention</a>
+          </h3>
+        </div>
+      </div>
+    </article>
+  </body></html>`, {
+    url: 'https://og.trakt.tv/dashboard',
+    runScripts: 'outside-only',
+    pretendToBeVisual: true,
+  });
+
+  const calls = [];
+  dom.window.fetch = (url) => {
+    calls.push(String(url));
+    const target = String(url);
+    let body = [];
+    if (target.includes('/shows/war-2026/translations/zh')) {
+      body = [{ language: 'zh', country: 'cn', title: '战争' }];
+    } else if (target.includes('/shows/war-2026/seasons/1/episodes/6/translations/zh')) {
+      body = [{ language: 'zh', country: 'cn', title: '关注的简单举动' }];
+    }
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve(body),
+      clone() { return this; },
+    });
+  };
+
+  evalSourceWithApiKey(dom);
+  await wait(1600);
+
+  const doc = dom.window.document;
+  const card = doc.querySelector('article.fanart-card');
+  const showTitle = card.querySelector('a.small-title');
+  const episodeTitle = card.querySelector('h3');
+
+  assert.strictEqual(showTitle.textContent, '战争', 'the Dashboard show label above the episode is localized');
+  assert.ok(showTitle.getAttribute('title').includes('WAR'), 'the show original stays in the tooltip');
+  assert.strictEqual(
+    episodeTitle.querySelector('.number').textContent,
+    '1x06',
+    'the episode number is untouched'
+  );
+  assert.ok(episodeTitle.textContent.includes('关注的简单举动'), 'the episode title remains localized');
+  assert.strictEqual(
+    card.querySelectorAll('.trakt-helper-og-original').length,
+    0,
+    'card labels do not add a visible original-title line'
+  );
+  assert.ok(calls.some((u) => u.includes('/shows/war-2026/translations/zh')));
+
+  await wait(300);
+  assert.strictEqual(showTitle.textContent, '战争', 'repeated scans do not duplicate the translated label');
+}
+
 
 // 页面自己的请求头里带着 trakt-api-key：源码不内置 key，等捕获后再发翻译请求。
 async function runApiKeyCaptureTest() {
@@ -2152,6 +2217,7 @@ async function runOgWatchingNowTest() {
   await runOgSeasonRowsTest();
   await runOgUpcomingScheduleTest();
   await runOgUpNextTest();
+  await runOgDashboardShowLabelTest();
   await runApiKeyCaptureTest();
   await runApiKeyScrapeTest();
   await runApiTokenForwardTest();

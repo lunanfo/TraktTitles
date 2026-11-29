@@ -1375,6 +1375,16 @@
       ogApplyCardTitle(title, entry);
     });
 
+    // Dashboard 的剧集卡把剧名放在独立的 `.small-title` 链接里（集名在下方 h3），
+    // 它既不在 h3 中，也不是 poster-card，需要单独处理。
+    document.querySelectorAll('article.fanart-card a.titles-link.small-title').forEach((anchor) => {
+      const entry = ogEntryFromHref(anchor.getAttribute('href'));
+      if (!entry || entry.season != null) return;
+      const data = ensureOgMedia(entry.type, entry.slug);
+      if (data === undefined) return;
+      ogApplyTitle(anchor, `${entry.type}:${entry.slug}`, data, { tooltip: true });
+    });
+
     // Dashboard 的 spotlight 卡片带一段简介，和标题分开处理。
     document.querySelectorAll('article.spotlight').forEach((card) => {
       const link = card.querySelector('h3 a[href^="/shows/"], h3 a[href^="/movies/"]');

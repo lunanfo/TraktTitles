@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Trakt Titles
 // @namespace    trakt-titles
-// @version      1.4.4
+// @version      1.4.5
 // @description  Restores missing titles on Trakt poster-only cards.
 // @author       lunanfo
 // @homepageURL  https://github.com/lunanfo/TraktTitles
@@ -1582,6 +1582,16 @@
       const title = anchor.querySelector('h3');
       if (!title) return;
       ogApplyCardTitle(title, entry);
+    });
+
+    // Dashboard 的剧集卡把剧名放在独立的 `.small-title` 链接里（集名在下方 h3），
+    // 它既不在 h3 中，也不是 poster-card，需要单独处理。
+    document.querySelectorAll('article.fanart-card a.titles-link.small-title').forEach((anchor) => {
+      const entry = ogEntryFromHref(anchor.getAttribute('href'));
+      if (!entry || entry.season != null) return;
+      const data = ensureOgMedia(entry.type, entry.slug);
+      if (data === undefined) return;
+      ogApplyTitle(anchor, `${entry.type}:${entry.slug}`, data, { tooltip: true });
     });
 
     // Dashboard 的 spotlight 卡片带一段简介，和标题分开处理。
