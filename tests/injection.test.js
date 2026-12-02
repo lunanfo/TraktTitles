@@ -1550,6 +1550,10 @@ async function runOgEpisodeTest() {
     </section>
     <section class="fanart-header">
       <div class="summary"><div class="episode-title">
+        <div class="title-tags"><span class="part links">
+          <a class="before-slash" href="/shows/severance">Severance</a>
+          <a class="before-slash" href="/shows/severance/seasons/1">Season 1</a>
+        </span></div>
         <h1><strong>1x01</strong> Good News About Hell <span class="year">2022</span></h1>
       </div></div>
     </section>
@@ -1562,15 +1566,19 @@ async function runOgEpisodeTest() {
   const calls = [];
   dom.window.fetch = (url) => {
     calls.push(String(url));
-    return Promise.resolve({
-      ok: true,
-      status: 200,
-      json: () => Promise.resolve([{
+    const target = String(url);
+    const body = target.includes('/shows/severance/translations/zh')
+      ? [{ language: 'zh', country: 'cn', title: '人生切割术' }]
+      : [{
         language: 'zh',
         country: 'cn',
         title: '有关地狱的好消息',
         overview: '马克升职成为部门主管。',
-      }]),
+      }];
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve(body),
       clone() { return this; },
     });
   };
@@ -1583,12 +1591,65 @@ async function runOgEpisodeTest() {
   assert.strictEqual(h1.querySelector('strong').textContent, '1x01', 'episode number is untouched');
   assert.ok(h1.textContent.includes('有关地狱的好消息'), 'episode title is localized');
   assert.strictEqual(doc.querySelector('.trakt-helper-og-original').textContent, 'Good News About Hell');
+  const breadcrumbShow = doc.querySelector('.title-tags a.before-slash');
+  assert.strictEqual(breadcrumbShow.textContent, '人生切割术', 'the show title in the episode breadcrumb is localized');
+  assert.ok(breadcrumbShow.getAttribute('title').includes('Severance'));
+  assert.strictEqual(
+    doc.querySelectorAll('.title-tags a.before-slash')[1].textContent,
+    'Season 1',
+    'the season breadcrumb label stays untouched'
+  );
   assert.strictEqual(
     doc.querySelector('.summary-frame .details > .overview').textContent,
     '马克升职成为部门主管。',
     'overview nested in .read-more is localized'
   );
   assert.ok(calls.some((u) => u.includes('/shows/severance/seasons/1/episodes/1/translations/zh')));
+}
+
+async function runOgEpisodeWithoutTranslationTest() {
+  const dom = new JSDOM(`<!doctype html><html lang="en"><body>
+    <section class="fanart-header">
+      <div class="summary"><div class="episode-title">
+        <div class="title-tags"><span class="part links">
+          <a class="before-slash" href="/shows/tetsuryo-meet-with-tetsudou-musume">TETSURYO! Meet with Tetsudou Musume</a>
+          <a class="before-slash" href="/shows/tetsuryo-meet-with-tetsudou-musume/seasons/1">Season 1</a>
+        </span></div>
+        <h1><strong>1x10 (10)</strong> Episode 10 <span class="year">2026</span></h1>
+      </div></div>
+    </section>
+  </body></html>`, {
+    url: 'https://og.trakt.tv/shows/tetsuryo-meet-with-tetsudou-musume/seasons/1/episodes/10',
+    runScripts: 'outside-only',
+    pretendToBeVisual: true,
+  });
+
+  dom.window.fetch = (url) => {
+    const target = String(url);
+    const body = target.includes('/shows/tetsuryo-meet-with-tetsudou-musume/translations/zh')
+      ? [{ language: 'zh', country: 'cn', title: '铁旅！邂逅铁道少女' }]
+      : [];
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve(body),
+      clone() { return this; },
+    });
+  };
+
+  evalSourceWithApiKey(dom);
+  await wait(1600);
+
+  const doc = dom.window.document;
+  assert.strictEqual(
+    doc.querySelector('.title-tags a.before-slash').textContent,
+    '铁旅！邂逅铁道少女',
+    'the show title is localized even when the episode has no Simplified translation'
+  );
+  assert.ok(
+    doc.querySelector('.episode-title h1').textContent.includes('Episode 10'),
+    'an unavailable episode translation leaves the original title intact'
+  );
 }
 
 async function runOgSeasonRowsTest() {
@@ -1671,6 +1732,75 @@ async function runOgSeasonRowsTest() {
   assert.ok(calls.some((u) => u.includes('/seasons/1/episodes/2/translations/zh')));
 }
 
+async function runOgAllSeasonsPageTest() {
+  const dom = new JSDOM(`<!doctype html><html lang="en"><body>
+    <section class="fanart-header">
+      <div class="summary"><div class="summary-title">
+        <div class="title-tags"><span class="part links">
+          <a class="before-slash" href="/shows/only-murders-in-the-building">Only Murders in the Building</a>
+        </span></div>
+        <h1>All Episodes <span class="year">2021 - 2027</span></h1>
+      </div></div>
+    </section>
+    <section class="summary-frame">
+      <div class="container"><div class="columns"><div class="info">
+        <div class="top"><div class="details">
+          <div class="tagline">The building always wins.</div>
+          <div class="overview collapsed">Three strangers share an obsession with true crime.</div>
+        </div></div>
+      </div></div></div>
+    </section>
+  </body></html>`, {
+    url: 'https://og.trakt.tv/shows/only-murders-in-the-building/seasons/all',
+    runScripts: 'outside-only',
+    pretendToBeVisual: true,
+  });
+
+  const calls = [];
+  dom.window.fetch = (url) => {
+    calls.push(String(url));
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve([{
+        language: 'zh',
+        country: 'cn',
+        title: '大楼里只有谋杀',
+        tagline: '大楼永远会赢。',
+        overview: '三个陌生人共同痴迷于真实犯罪。',
+      }]),
+      clone() { return this; },
+    });
+  };
+
+  evalSourceWithApiKey(dom);
+  await wait(1500);
+
+  const doc = dom.window.document;
+  const breadcrumbShow = doc.querySelector('.title-tags a.before-slash');
+  assert.strictEqual(
+    breadcrumbShow.textContent,
+    '大楼里只有谋杀',
+    'the show title is localized on the all-seasons page'
+  );
+  assert.ok(breadcrumbShow.getAttribute('title').includes('Only Murders in the Building'));
+  assert.ok(
+    doc.querySelector('.summary-title h1').textContent.startsWith('All Episodes'),
+    'the All Episodes page heading stays untouched'
+  );
+  assert.strictEqual(
+    doc.querySelector('.summary-frame .tagline').textContent,
+    '大楼永远会赢。'
+  );
+  assert.strictEqual(
+    doc.querySelector('.summary-frame .overview').textContent,
+    '三个陌生人共同痴迷于真实犯罪。'
+  );
+  assert.ok(
+    calls.some((url) => url.includes('/shows/only-murders-in-the-building/translations/zh'))
+  );
+}
+
 
 // Dashboard 的 Upcoming Schedule：周视图用 a.show，焦点卡片用 h4 > a，
 // 单集名在 .episodes 里（<b>集号</b> + 文本），都不在 h3 里。
@@ -1714,6 +1844,17 @@ async function runOgUpcomingScheduleTest() {
               </li>
             </ul>
           </div>
+          <div class="day">
+            <h3>Monday <span class="date">Dec <b>7</b></span></h3>
+            <ul>
+              <li class="row">
+                <span class="text">
+                  <a class="show" href="/shows/the-simpsons">The Simpsons</a>
+                  <div class="line"><a href="/shows/the-simpsons/seasons/38/episodes/10">38x10 Don't Marge with Texas</a></div>
+                </span>
+              </li>
+            </ul>
+          </div>
         </div>
       </div>
     </section>
@@ -1736,6 +1877,10 @@ async function runOgUpcomingScheduleTest() {
       body = [{ language: 'zh', country: 'cn', title: '塔尔萨之王' }];
     } else if (target.includes('/shows/tulsa-king/seasons/3/episodes/1/translations/zh')) {
       body = [{ language: 'zh', country: 'cn', title: '开端' }];
+    } else if (target.includes('/shows/the-simpsons/translations/zh')) {
+      body = [{ language: 'zh', country: 'cn', title: '辛普森一家' }];
+    } else if (target.includes('/shows/the-simpsons/seasons/38/episodes/10/translations/zh')) {
+      body = [{ language: 'zh', country: 'cn', title: '不要在德州和玛姬结婚' }];
     } else if (target.includes('/movies/dune-part-two-2024/translations/zh')) {
       body = [{ language: 'zh', country: 'cn', title: '沙丘2', tagline: '战斗万岁。' }];
     } else {
@@ -1774,6 +1919,18 @@ async function runOgUpcomingScheduleTest() {
   const rowEpisode = doc.querySelector('.schedule li.row .episodes a');
   assert.strictEqual(rowEpisode.querySelector('b').textContent, '3x01');
   assert.strictEqual(rowEpisode.textContent.replace(/\s+/g, ' ').trim(), '3x01 开端');
+
+  const weeklyRow = doc.querySelectorAll('.schedule .week .day')[1];
+  assert.strictEqual(
+    weeklyRow.querySelector('a.show').textContent,
+    '辛普森一家',
+    'the current weekly row show title is localized'
+  );
+  assert.strictEqual(
+    weeklyRow.querySelector('.line a').textContent,
+    '38x10 不要在德州和玛姬结婚',
+    'the current weekly row episode title is localized without an .episodes wrapper'
+  );
 
   // 日期标题是界面文案，不能动。
   assert.ok(doc.querySelector('.schedule .spotlight > h3').textContent.startsWith('Today'));
@@ -2214,7 +2371,9 @@ async function runOgWatchingNowTest() {
   await runOgTrendingTest();
   await runOgDetailTest();
   await runOgEpisodeTest();
+  await runOgEpisodeWithoutTranslationTest();
   await runOgSeasonRowsTest();
+  await runOgAllSeasonsPageTest();
   await runOgUpcomingScheduleTest();
   await runOgUpNextTest();
   await runOgDashboardShowLabelTest();

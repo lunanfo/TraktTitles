@@ -1052,7 +1052,7 @@
   // 从链接里解析媒体（电影/剧）或单集；OG 站的链接都是站内相对路径。
   function ogEntryFromHref(href) {
     const match = String(href || '').match(
-      /^\/(shows|movies)\/([^/?#]+)(?:\/seasons\/(\d+)\/episodes\/(\d+))?/
+      /^\/(shows|movies)\/([^/?#]+)(?:\/seasons\/(\d+)(?:\/episodes\/(\d+))?)?/
     );
     if (!match) return null;
     const slug = decodeURIComponent(match[2]);
@@ -1072,16 +1072,18 @@
     if (!document.querySelector('.summary-title h1, .episode-title h1')) return null;
     const path = window.location.pathname;
     const match = path.match(
-      /^\/(shows|movies)\/([^/]+)(?:\/seasons\/(\d+)(?:\/episodes\/(\d+))?)?\/?$/
+      /^\/(shows|movies)\/([^/]+)(?:\/seasons\/(\d+|all)(?:\/episodes\/(\d+))?)?\/?$/
     );
     if (!match) return null;
     const slug = decodeURIComponent(match[2]);
     if (OG_CHART_SLUGS.has(slug)) return null;
+    const allSeasons = match[3] === 'all';
     return {
       type: match[1] === 'movies' ? 'movie' : 'show',
       slug,
-      season: match[3] ? parseInt(match[3], 10) : null,
+      season: match[3] && !allSeasons ? parseInt(match[3], 10) : null,
       episode: match[4] ? parseInt(match[4], 10) : null,
+      allSeasons,
     };
   }
 
@@ -1281,10 +1283,34 @@
     if (original && current !== original) node.nodeValue = original;
   }
 
+  // 分集/季页顶部面包屑里的剧名也在 `.title-tags` 中，和下方 h1 是独立节点。
+  function scanOgDetailBreadcrumb(route) {
+    const data = ensureOgMedia(route.type, route.slug);
+    if (data === undefined) return;
+
+    document.querySelectorAll('.fanart-header .title-tags a[href]').forEach((anchor) => {
+      const entry = ogEntryFromHref(anchor.getAttribute('href'));
+      if (!entry || entry.type !== route.type || entry.slug !== route.slug) return;
+      if (entry.season != null) return;
+      ogApplyTitle(anchor, `${entry.type}:${entry.slug}`, data, { tooltip: true });
+    });
+  }
+
   function scanOgDetail(route) {
     const titleElement = document.querySelector('.summary-title h1, .episode-title h1');
     const overviewElement = document.querySelector('.summary-frame .details > .overview');
     const taglineElement = document.querySelector('.summary-frame .details > .tagline');
+
+    scanOgDetailBreadcrumb(route);
+
+    if (route.allSeasons) {
+      // All Episodes 是页面标题，不能替换成剧名；只本地化顶部剧名和本剧简介。
+      const data = ensureOgMedia(route.type, route.slug);
+      if (data === undefined) return;
+      ogApplyOverview(overviewElement, data && data.overview);
+      ogApplyOverview(taglineElement, data && data.tagline);
+      return;
+    }
 
     if (route.episode) {
       const data = ensureOgEpisode(route.slug, route.season, route.episode);
@@ -1469,7 +1495,9 @@
       ogApplyTitle(anchor, `${entry.type}:${entry.slug}`, data, { tooltip: true });
     });
 
-    document.querySelectorAll('.schedule .episodes a[href*="/episodes/"]').forEach((anchor) => {
+    // 周视图的单集链接现在位于 `.line` 中，不再包在 `.episodes` 里；
+    // `.line` 同时覆盖焦点卡的旧结构，避免两种排班卡只修到其中一种。
+    document.querySelectorAll('.schedule .line a[href*="/episodes/"]').forEach((anchor) => {
       const entry = ogEntryFromHref(anchor.getAttribute('href'));
       if (!entry || entry.season == null || entry.number == null) return;
       const data = ensureOgEpisode(entry.slug, entry.season, entry.number);
