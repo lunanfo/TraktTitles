@@ -42,6 +42,10 @@ Trakt 网页（app.trakt.tv）中：
    - Dashboard 的 **Up Next**（`components/media/OnDeckCard.svelte` → `PosterCard.svelte`）把「集号 + 集名」拼成**一个文本节点**（`3x03 集名`，h3 里没有 `.number` span），替换时要用正则保留 `S2E01` / `3x03` / `3x03 (669)` / `Special 2` 前缀，否则界面上只剩中文集名；卡片下面的剧名小行是 `a.show-link`（不是 `a.show`），也要翻译。
    - **Watching Now** 条（`components/users/WatchingNowBar.svelte`）：`p.what > a` 里 `<strong>` 是剧名/片名，`.episode-title` 是带引号的集名（`"Eyes on the Inside"`），`.sxe` 的集号不动；替换集名时要用 `ogPreserveQuotes` 保留原引号，`who-text` 的 UI 文案不动。
    - Dashboard 的 **Upcoming Schedule**（`components/dashboard/SchedulePanel.svelte`）不走 h3：周视图的剧名是 `a.show`，焦点卡片是 `.schedule h4 > a`，日程里的集名在 `.schedule .episodes a[href*="/episodes/"]`（结构 `<a><b>3x04</b> 集名</a>`，只改文本节点），电影那行是 `.schedule .episodes .tagline`（Trakt tagline）。日期标题 `h3`（Today / Tomorrow + 日期）是界面文案，不能动。
+   - **个人主页 / History / Progress**（`/users/:user`、`/history`、`/progress`）：
+     - Stats 统计卡片（`.boxes .box`）：`Last Watched` 的剧名与集名在 `.title a` 下的 `h3/h4 > span.text`（集名带 `<b>1x07</b>` 前缀）；`Shows Finished` 底部 `Latest:` 剧名在 `.foot a > b`。
+     - 剧集海报卡（`article.poster-card`，用于 Recently Watched Episodes、Comments、History）：主标题 `h3` 为分集名，剧名在紧邻的 `.titles a.titles-link[href^="/shows/"] > span.subtitle`（必须先确认主标题链接含 `/seasons/`，避免误改电影观看时间或 Most Watched 统计行）；海报悬停 `.poster-wrapper .tooltip-box` 里的 `.tip-show` 与 `b.number` 所在行一并汉化。
+     - Progress 页每行底部的 `Last watched 1x06 "Episode Title" 13 days ago` 链接不走 h3，按集号 + 引号集名定位，只原位替换引号内的集名文本，保留集号、引号与相对时间，不触碰展开后的纯数字集号方块。
    - 接口和 tvtime 一样走公开 API+后台桥：`/shows|movies/{slug}/translations/zh`、`/shows/{slug}/seasons/{s}/translations/zh`、`/shows/{slug}/seasons/{s}/episodes/{e}/translations/zh`。只取 `country=cn`，没有就退回无地区条目，没有简体标题就保留英文原名，不用 tw/hk 补位。
    - 译名 / 简介按 `` `${type}:${slug}` ``、`` `${slug}:${s}` ``、`` `${slug}:${s}:${e}` `` 存 `sessionStorage`（`trakt_og_zh_cache`）；请求走 6 并发的队列，避免一页几十张卡一次性打爆接口。
 7. **Client ID / token / 限流** —— 源码里**不再硬编码** Trakt Client ID（`DEFAULT_API_KEY` 已删除）：

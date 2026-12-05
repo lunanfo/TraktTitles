@@ -1393,12 +1393,62 @@
       ogApplyCardTitle(title, entry);
     });
 
-    document.querySelectorAll('article.poster-card a.titles-link').forEach((anchor) => {
-      const entry = ogEntryFromHref(anchor.getAttribute('href'));
-      if (!entry) return;
-      const title = anchor.querySelector('h3');
-      if (!title) return;
-      ogApplyCardTitle(title, entry);
+    document.querySelectorAll('article.poster-card').forEach((card) => {
+      let hasEpisodeOrSeasonTitle = false;
+      card.querySelectorAll('a.titles-link').forEach((anchor) => {
+        const href = anchor.getAttribute('href') || '';
+        const title = anchor.querySelector('h3');
+        if (!title) return;
+        if (/\/seasons\/\d+/.test(href)) hasEpisodeOrSeasonTitle = true;
+        const entry = ogEntryFromHref(href);
+        if (!entry) return;
+        ogApplyCardTitle(title, entry);
+      });
+
+      // 个人主页「Recently Watched Episodes」「Comments」和历史页（History）的剧集海报卡，
+      // 集名在 h3，剧名在紧邻的 `<a class="titles-link" href="/shows/..."><span class="subtitle">`。
+      // 只在主标题是单集或季时替换，避免误伤电影观看时间或剧集统计（如 5h 47m / 7 plays）。
+      if (hasEpisodeOrSeasonTitle) {
+        card.querySelectorAll('.titles a.titles-link[href^="/shows/"]').forEach((anchor) => {
+          if (anchor.querySelector('h3')) return;
+          const entry = ogEntryFromHref(anchor.getAttribute('href'));
+          if (!entry || entry.type !== 'show' || entry.season != null) return;
+          const subtitle = anchor.querySelector('span.subtitle');
+          if (!subtitle) return;
+          const data = ensureOgMedia(entry.type, entry.slug);
+          if (data === undefined) return;
+          ogApplyTitle(subtitle, `${entry.type}:${entry.slug}`, data, { tooltip: true });
+        });
+      }
+
+      // 海报悬停提示框（.poster-wrapper .tooltip-box）里的剧名 .tip-show 与单集名。
+      const wrapper = card.querySelector('.poster-wrapper');
+      const posterLink = wrapper && wrapper.querySelector('a.poster[href]');
+      const posterEntry = posterLink ? ogEntryFromHref(posterLink.getAttribute('href')) : null;
+      const tooltipBox = posterEntry && wrapper.querySelector('.tooltip-box');
+      if (tooltipBox) {
+        const tipShow = tooltipBox.querySelector('.tip-show');
+        if (tipShow) {
+          const showData = ensureOgMedia(posterEntry.type, posterEntry.slug);
+          if (showData !== undefined) {
+            ogApplyTitle(tipShow, `${posterEntry.type}:${posterEntry.slug}`, showData);
+          }
+        }
+        if (posterEntry.season != null && posterEntry.number != null) {
+          const numberEl = tooltipBox.querySelector('b.number, .number');
+          const episodeHost = numberEl && numberEl.parentElement;
+          if (episodeHost) {
+            const epData = ensureOgEpisode(posterEntry.slug, posterEntry.season, posterEntry.number);
+            if (epData !== undefined) {
+              ogApplyTitle(
+                episodeHost,
+                `episode:${posterEntry.slug}:${posterEntry.season}:${posterEntry.number}`,
+                epData
+              );
+            }
+          }
+        }
+      }
     });
 
     // Dashboard 的剧集卡把剧名放在独立的 `.small-title` 链接里（集名在下方 h3），
@@ -1524,6 +1574,121 @@
     });
   }
 
+  // Progress 页每行底部的「Last watched 1x06 "Episode Title" 13 days ago」链接：
+  // 集名可能是子节点（如 <span>"Title"</span> / <q>Title</q>），也可能是直接文本节点；
+  // 只替换引号内的集名，保留 "Last watched"、集号、引号和相对时间，不拆改 Svelte 文本节点。
+  function ogApplyQuotedEpisodeLink(anchor, entry) {
+    const key = `episode:${entry.slug}:${entry.season}:${entry.number}`;
+    const explicitHost = anchor.querySelector('q, .episode-title, .title');
+    if (explicitHost && ogDirectTextNode(explicitHost)) {
+      const data = ensureOgEpisode(entry.slug, entry.season, entry.number);
+      if (data === undefined) return;
+      ogApplyTitle(explicitHost, key, data, { tooltip: true });
+      return;
+    }
+
+    const walker = document.createTreeWalker(anchor, NodeFilter.SHOW_TEXT);
+    let quotedNode = null;
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      const parent = node.parentElement;
+      if (parent && parent.closest('svg, b, strong, time, .number, .sxe')) continue;
+      if (/[“"][^“”"]+[”"]/.test(node.nodeValue || '')) {
+        quotedNode = node;
+        break;
+      }
+    }
+    if (!quotedNode) return;
+
+    const data = ensureOgEpisode(entry.slug, entry.season, entry.number);
+    if (data === undefined) return;
+
+    const parent = quotedNode.parentElement;
+    if (
+      parent && parent !== anchor
+      && /^\s*[“"][\s\S]+[”"]\s*$/.test(quotedNode.nodeValue || '')
+    ) {
+      ogApplyTitle(parent, key, data, { tooltip: true });
+      return;
+    }
+
+    if (anchor.dataset.traktOgKey !== key) {
+      anchor.dataset.traktOgKey = key;
+      delete anchor.dataset.traktOgOriginal;
+      if (anchor.dataset.traktOgTooltip === '1') {
+        anchor.removeAttribute('title');
+        delete anchor.dataset.traktOgTooltip;
+      }
+    }
+
+    const current = quotedNode.nodeValue || '';
+    const match = current.match(/^(\s*[“"])([\s\S]+)([”"]\s*)$/)
+      || current.match(/([“"])([^“”"]+)([”"])/);
+    if (!match) return;
+
+    const openQuote = match[1];
+    const inner = match[2].trim();
+    const closeQuote = match[3];
+    const localizedTitle = data && data.title ? data.title.trim() : '';
+
+    let original = anchor.dataset.traktOgOriginal || '';
+    if (inner && !ZH_REGEX.test(inner) && !sameTitle(inner, localizedTitle)
+      && (!original || !sameTitle(inner, original))) {
+      original = inner;
+      anchor.dataset.traktOgOriginal = inner;
+    }
+
+    if (!localizedTitle || (original && sameTitle(localizedTitle, original))) {
+      if (original && inner !== original) {
+        quotedNode.nodeValue = current.replace(match[0], `${openQuote}${original}${closeQuote}`);
+      }
+      if (anchor.dataset.traktOgTooltip === '1') {
+        anchor.removeAttribute('title');
+        delete anchor.dataset.traktOgTooltip;
+      }
+      return;
+    }
+
+    const next = current.replace(match[0], `${openQuote}${localizedTitle}${closeQuote}`);
+    if (current !== next) quotedNode.nodeValue = next;
+    const label = original ? `${localizedTitle} (${original})` : localizedTitle;
+    if (anchor.getAttribute('title') !== label) anchor.title = label;
+    anchor.dataset.traktOgTooltip = '1';
+  }
+
+  // 个人主页 Stats 统计区（Last Watched 卡片、Shows Finished 的 Latest 链接）
+  // 以及 Progress 页每行底部的 Last watched 单集链接。
+  function scanOgProfileAndProgress() {
+    document.querySelectorAll(
+      '.boxes .box .title a[href^="/shows/"], .boxes .box .title a[href^="/movies/"]'
+    ).forEach((anchor) => {
+      const entry = ogEntryFromHref(anchor.getAttribute('href'));
+      if (!entry) return;
+      const target = anchor.querySelector('span.text') || anchor.querySelector('h3, h4') || anchor;
+      ogApplyCardTitle(target, entry);
+    });
+
+    document.querySelectorAll(
+      '.boxes .box .foot a[href^="/shows/"], .boxes .box .foot a[href^="/movies/"]'
+    ).forEach((anchor) => {
+      const entry = ogEntryFromHref(anchor.getAttribute('href'));
+      if (!entry) return;
+      const target = ogDirectTextNode(anchor) ? anchor : (anchor.querySelector('b, strong') || anchor);
+      ogApplyCardTitle(target, entry);
+    });
+
+    document.querySelectorAll('a[href*="/episodes/"]').forEach((anchor) => {
+      if (anchor.closest(OG_CARD_EXCLUDED)) return;
+      if (anchor.classList.contains('titles-link') || anchor.classList.contains('poster')) return;
+      if (anchor.closest('h1, h2, h3, h4, .schedule, p.what')) return;
+      const text = anchor.textContent || '';
+      if (!/\b(?:\d+x\d+|S\d+\s*E\d+)\b/i.test(text)) return;
+      const entry = ogEntryFromHref(anchor.getAttribute('href'));
+      if (!entry || entry.season == null || entry.number == null) return;
+      ogApplyQuotedEpisodeLink(anchor, entry);
+    });
+  }
+
   function scanOg() {
     // 清理脱离标题的旧原名行（Svelte 重渲染时可能留下孤儿节点）。
     document.querySelectorAll(`.${OG_ORIGINAL_CLASS}`).forEach((line) => {
@@ -1536,6 +1701,7 @@
     scanOgHeroes();
     scanOgWatchingNow();
     scanOgInlineTitles();
+    scanOgProfileAndProgress();
     scanOgCards();
     scanOgEpisodeRows();
   }
