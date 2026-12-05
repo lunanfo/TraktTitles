@@ -2345,6 +2345,221 @@ async function runOgWatchingNowTest() {
   assert.ok(calls.some((u) => u.includes('/shows/nocturne/seasons/1/episodes/3/translations/zh')));
 }
 
+// OG Redux 个人主页（Stats 统计区 + Recently Watched / Comments 海报卡）与历史页（History）：
+// 1. Stats 里的 Last Watched（剧名 + 集名）和 Shows Finished 底部 Latest 剧名都要汉化；
+// 2. 剧集海报卡副标题的剧名和海报悬停 tooltip 要汉化，但观看时间和 Most Watched 统计不能被误改。
+async function runOgProfileAndHistoryTest() {
+  const dom = new JSDOM(`<!doctype html><html lang="en"><body>
+    <section aria-label="Stats" class="boxes paged">
+      <div class="box">
+        <div class="head"><p class="label">Last Watched</p></div>
+        <div class="body">
+          <div class="title">
+            <a href="/shows/nocturne"><h3><span class="text"> Nocturne</span></h3></a>
+            <a href="/shows/nocturne/seasons/1/episodes/3"><h4><span class="text"><b>1x03</b> Eyes on the Inside</span></h4></a>
+          </div>
+        </div>
+      </div>
+      <div class="box finished toned">
+        <div class="foot">Latest: <a href="/shows/nocturne"><b>Nocturne</b></a>, yesterday</div>
+      </div>
+    </section>
+
+    <div class="poster-grid">
+      <article class="poster-card ep-card">
+        <div class="poster-wrapper">
+          <a class="poster screenshot" href="/shows/war-2026/seasons/1/episodes/6"><img src="still.webp" alt=""></a>
+          <span popover="hint" role="tooltip" class="tooltip top">
+            <span class="tooltip-box top">
+              <span class="tip-show">WAR</span>
+              <span><b class="number">1x06</b>\u00a0The Simple Act of Paying Attention</span>
+            </span>
+          </span>
+        </div>
+        <div class="titles">
+          <a class="titles-link" href="/shows/war-2026/seasons/1/episodes/6">
+            <h3><span class="number">1x06</span> The Simple Act of Paying Attention</h3>
+          </a>
+          <a class="titles-link show-sub" href="/shows/war-2026">
+            <span class="subtitle">WAR</span>
+          </a>
+          <a class="titles-link date-sub" href="/shows/war-2026/seasons/1/episodes/6">
+            <span class="subtitle">Nov 22, 2026 17:05</span>
+          </a>
+        </div>
+      </article>
+
+      <article class="poster-card movie-card">
+        <div class="titles">
+          <a class="titles-link" href="/movies/hope-2026"><h3>Hope</h3></a>
+          <a class="titles-link movie-date" href="/movies/hope-2026"><span class="subtitle">Oct 25, 2026 17:17</span></a>
+        </div>
+      </article>
+
+      <article class="poster-card most-watched-show">
+        <div class="titles">
+          <a class="titles-link" href="/shows/nocturne"><h3>Nocturne</h3></a>
+          <a class="titles-link show-time" href="/shows/nocturne"><span class="subtitle">5h 47m</span></a>
+          <a class="titles-link show-plays" href="/shows/nocturne"><span class="subtitle">7 plays</span></a>
+        </div>
+      </article>
+    </div>
+  </body></html>`, {
+    url: 'https://og.trakt.tv/users/nfervor',
+    runScripts: 'outside-only',
+    pretendToBeVisual: true,
+  });
+
+  dom.window.fetch = (url) => {
+    const target = String(url);
+    let body = [];
+    if (target.includes('/shows/nocturne/translations/zh')) {
+      body = [{ language: 'zh', country: 'cn', title: '夜曲' }];
+    } else if (target.includes('/shows/nocturne/seasons/1/episodes/3/translations/zh')) {
+      body = [{ language: 'zh', country: 'cn', title: '墙内眼线' }];
+    } else if (target.includes('/shows/war-2026/translations/zh')) {
+      body = [{ language: 'zh', country: 'cn', title: '律界战争' }];
+    } else if (target.includes('/shows/war-2026/seasons/1/episodes/6/translations/zh')) {
+      body = [{ language: 'zh', country: 'cn', title: '关注的简单举动' }];
+    } else if (target.includes('/movies/hope-2026/translations/zh')) {
+      body = [{ language: 'zh', country: 'cn', title: '希望' }];
+    }
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body), clone() { return this; } });
+  };
+
+  evalSourceWithApiKey(dom);
+  const doc = dom.window.document;
+  const epShowSub = doc.querySelector('.ep-card .show-sub .subtitle');
+  const statsShow = doc.querySelector('.boxes .title h3 .text');
+  const statsEp = doc.querySelector('.boxes .title h4 .text');
+  const statsLatest = doc.querySelector('.boxes .foot a b');
+
+  for (let i = 0; i < 80 && (
+    epShowSub.textContent.trim() !== '律界战争'
+    || statsShow.textContent.trim() !== '夜曲'
+    || !statsEp.textContent.includes('墙内眼线')
+  ); i++) {
+    await wait(50);
+  }
+
+  assert.strictEqual(statsShow.textContent.trim(), '夜曲', 'Stats Last Watched show is localized');
+  assert.strictEqual(statsEp.querySelector('b').textContent, '1x03', 'Stats episode number stays');
+  assert.strictEqual(statsEp.textContent.replace(/\s+/g, ' ').trim(), '1x03 墙内眼线', 'Stats Last Watched episode is localized');
+  assert.strictEqual(statsLatest.textContent.trim(), '夜曲', 'Stats Shows Finished Latest show is localized');
+  assert.strictEqual(doc.querySelector('.boxes .foot').textContent.trim(), 'Latest: 夜曲, yesterday');
+
+  assert.strictEqual(doc.querySelector('.ep-card h3').textContent.replace(/\s+/g, ' ').trim(), '1x06 关注的简单举动');
+  assert.strictEqual(epShowSub.textContent.trim(), '律界战争', 'episode card show subtitle is localized');
+  assert.strictEqual(epShowSub.getAttribute('title'), '律界战争 (WAR)');
+  assert.strictEqual(doc.querySelector('.ep-card .date-sub .subtitle').textContent.trim(), 'Nov 22, 2026 17:05',
+    'episode watched date stays untouched');
+
+  assert.strictEqual(doc.querySelector('.ep-card .tooltip-box .tip-show').textContent.trim(), '律界战争',
+    'poster hover tooltip show name is localized');
+  assert.strictEqual(
+    doc.querySelector('.ep-card .tooltip-box b.number').parentElement.textContent.replace(/\s+/g, ' ').trim(),
+    '1x06 关注的简单举动',
+    'poster hover tooltip episode title is localized'
+  );
+
+  assert.strictEqual(doc.querySelector('.movie-card h3').textContent.trim(), '希望');
+  assert.strictEqual(doc.querySelector('.movie-card .movie-date .subtitle').textContent.trim(), 'Oct 25, 2026 17:17',
+    'movie watched date is not overwritten by movie title');
+  assert.strictEqual(doc.querySelector('.most-watched-show h3').textContent.trim(), '夜曲');
+  assert.strictEqual(doc.querySelector('.most-watched-show .show-time .subtitle').textContent.trim(), '5h 47m',
+    'Most Watched watch time is not overwritten');
+  assert.strictEqual(doc.querySelector('.most-watched-show .show-plays .subtitle').textContent.trim(), '7 plays',
+    'Most Watched play count is not overwritten');
+}
+
+// OG Redux Progress 页：每行底部的 Last watched 1x06 "Episode Title" 13 days ago 链接
+// （兼容子节点包裹、直接文本节点、以及 <q> 三种写法），不破坏展开后的纯数字集号方块。
+async function runOgProgressLastWatchedTest() {
+  const dom = new JSDOM(`<!doctype html><html lang="en"><body>
+    <section class="progress-list">
+      <div class="progress-row row-span">
+        <a class="last-watched-span" href="/shows/war-2026/seasons/1/episodes/6">
+          Last watched <b>1x06</b> <span class="ep-name">"The Simple Act of Paying Attention"</span> <time>13 days ago</time>
+        </a>
+        <ul aria-label="Season 1 episodes">
+          <li><a class="ep-box" href="/shows/war-2026/seasons/1/episodes/6" aria-label='1x06 "The Simple Act of Paying Attention", watched Nov 22, 2026'>6</a></li>
+        </ul>
+      </div>
+      <div class="progress-row row-text">
+        <a class="last-watched-text" href="/shows/black-doves/seasons/2/episodes/6">
+          Last watched <b>2x06</b> "Peace Summit" 13 days ago
+        </a>
+      </div>
+      <div class="progress-row row-q">
+        <a class="last-watched-q" href="/shows/nocturne/seasons/1/episodes/3">
+          Last watched <b>1x03</b> <q>Eyes on the Inside</q> 2 days ago
+        </a>
+      </div>
+      <div class="progress-row row-missing">
+        <a class="last-watched-missing" href="/shows/nocturne/seasons/1/episodes/7">
+          Last watched <b>1x07</b> "Grey Skies" 11 hours ago
+        </a>
+      </div>
+    </section>
+  </body></html>`, {
+    url: 'https://og.trakt.tv/users/nfervor/progress',
+    runScripts: 'outside-only',
+    pretendToBeVisual: true,
+  });
+
+  dom.window.fetch = (url) => {
+    const target = String(url);
+    let body = [];
+    if (target.includes('/shows/war-2026/seasons/1/episodes/6/translations/zh')) {
+      body = [{ language: 'zh', country: 'cn', title: '关注的简单举动' }];
+    } else if (target.includes('/shows/black-doves/seasons/2/episodes/6/translations/zh')) {
+      body = [{ language: 'zh', country: 'cn', title: '和平峰会' }];
+    } else if (target.includes('/shows/nocturne/seasons/1/episodes/3/translations/zh')) {
+      body = [{ language: 'zh', country: 'cn', title: '墙内眼线' }];
+    }
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body), clone() { return this; } });
+  };
+
+  evalSourceWithApiKey(dom);
+  const doc = dom.window.document;
+  const spanLink = doc.querySelector('.last-watched-span');
+  const textLink = doc.querySelector('.last-watched-text');
+  const qLink = doc.querySelector('.last-watched-q');
+  const missingLink = doc.querySelector('.last-watched-missing');
+
+  for (let i = 0; i < 80 && (
+    !spanLink.textContent.includes('关注的简单举动')
+    || !textLink.textContent.includes('和平峰会')
+    || !qLink.textContent.includes('墙内眼线')
+  ); i++) {
+    await wait(50);
+  }
+
+  assert.strictEqual(
+    spanLink.textContent.replace(/\s+/g, ' ').trim(),
+    'Last watched 1x06 "关注的简单举动" 13 days ago',
+    'Last watched pill with child span is localized while keeping quotes and relative time'
+  );
+  assert.strictEqual(
+    textLink.textContent.replace(/\s+/g, ' ').trim(),
+    'Last watched 2x06 "和平峰会" 13 days ago',
+    'Last watched pill with direct text node is localized in place'
+  );
+  assert.strictEqual(textLink.getAttribute('title'), '和平峰会 (Peace Summit)');
+  assert.strictEqual(
+    qLink.textContent.replace(/\s+/g, ' ').trim(),
+    'Last watched 1x03 墙内眼线 2 days ago',
+    'Last watched pill with <q> is localized'
+  );
+  assert.strictEqual(
+    missingLink.textContent.replace(/\s+/g, ' ').trim(),
+    'Last watched 1x07 "Grey Skies" 11 hours ago',
+    'untranslated Last watched episode stays unchanged'
+  );
+  assert.strictEqual(doc.querySelector('.ep-box').textContent.trim(), '6',
+    'expanded season episode number square stays numeric');
+}
+
 (async () => {
   await runSearchTest();
   await runSmartListTest();
@@ -2382,6 +2597,8 @@ async function runOgWatchingNowTest() {
   await runApiTokenForwardTest();
   await runRateLimitBackoffTest();
   await runOgWatchingNowTest();
+  await runOgProfileAndHistoryTest();
+  await runOgProgressLastWatchedTest();
   console.log(`[${process.env.TARGET || 'extension'}] RESULT: ALL PASS`);
   process.exit(0);
 })();
