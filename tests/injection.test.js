@@ -2560,6 +2560,91 @@ async function runOgProgressLastWatchedTest() {
     'expanded season episode number square stays numeric');
 }
 
+// OG Redux Circle（People you follow）区域：
+// 顶部焦点横幅 `article.banner h4.title > a` 以及关注者弹窗 `div.panel[id^="social-"] header h4 > a`。
+async function runOgCircleHighlightsTest() {
+  const dom = new JSDOM(`<!doctype html><html lang="en"><body>
+    <div class="circle">
+      <div class="highlights">
+        <div class="circle">
+          <article class="banner">
+            <div class="story">
+              <p class="kicker"><span>5 people you follow</span></p>
+              <h4 class="title"><a href="/shows/dexter-resurrection">Dexter: Resurrection</a></h4>
+            </div>
+            <div popover="manual" role="dialog" id="social-c458" class="panel below" aria-labelledby="social-c458-title">
+              <header>
+                <div>
+                  <span class="eyebrow">People you follow</span>
+                  <h4 id="social-c458-title"><a href="/shows/dexter-resurrection">Dexter: Resurrection</a></h4>
+                </div>
+              </header>
+            </div>
+          </article>
+          <ul class="standouts">
+            <li>
+              <article class="fanart-card">
+                <div class="fanart">
+                  <div class="titles">
+                    <div class="title-wrapper">
+                      <h3><a class="titles-link" href="/shows/nocturne">Nocturne</a></h3>
+                    </div>
+                  </div>
+                  <div popover="manual" role="dialog" id="social-c459" class="panel" aria-labelledby="social-c459-title">
+                    <header>
+                      <div>
+                        <span class="eyebrow">People you follow</span>
+                        <h4 id="social-c459-title"><a href="/shows/nocturne">Nocturne</a></h4>
+                      </div>
+                    </header>
+                  </div>
+                </div>
+              </article>
+            </li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </body></html>`, {
+    url: 'https://og.trakt.tv/dashboard',
+    runScripts: 'outside-only',
+    pretendToBeVisual: true,
+  });
+
+  dom.window.fetch = (url) => {
+    const target = String(url);
+    let body = [];
+    if (target.includes('/shows/dexter-resurrection/translations/zh')) {
+      body = [{ language: 'zh', country: 'cn', title: '嗜血法医：复活' }];
+    } else if (target.includes('/shows/nocturne/translations/zh')) {
+      body = [{ language: 'zh', country: 'cn', title: '夜曲' }];
+    }
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body), clone() { return this; } });
+  };
+
+  evalSourceWithApiKey(dom);
+  const doc = dom.window.document;
+  const bannerLink = doc.querySelector('article.banner h4.title a');
+  const bannerPopoverLink = doc.querySelector('#social-c458-title a');
+  const standoutTitle = doc.querySelector('ul.standouts article.fanart-card h3');
+  const standoutPopoverLink = doc.querySelector('#social-c459-title a');
+
+  for (let i = 0; i < 80 && (
+    bannerLink.textContent.trim() !== '嗜血法医：复活'
+    || bannerPopoverLink.textContent.trim() !== '嗜血法医：复活'
+    || standoutPopoverLink.textContent.trim() !== '夜曲'
+  ); i++) {
+    await wait(50);
+  }
+
+  assert.strictEqual(bannerLink.textContent.trim(), '嗜血法医：复活', 'Circle banner h4 title is localized');
+  assert.strictEqual(bannerLink.getAttribute('title'), '嗜血法医：复活 (Dexter: Resurrection)');
+  assert.strictEqual(bannerPopoverLink.textContent.trim(), '嗜血法医：复活', 'banner social popover title is localized');
+  assert.strictEqual(standoutTitle.textContent.trim(), '夜曲', 'standout fanart card title is localized');
+  assert.strictEqual(standoutPopoverLink.textContent.trim(), '夜曲', 'standout social popover title is localized');
+  assert.strictEqual(standoutPopoverLink.getAttribute('title'), '夜曲 (Nocturne)');
+}
+
 (async () => {
   await runSearchTest();
   await runSmartListTest();
@@ -2599,6 +2684,7 @@ async function runOgProgressLastWatchedTest() {
   await runOgWatchingNowTest();
   await runOgProfileAndHistoryTest();
   await runOgProgressLastWatchedTest();
+  await runOgCircleHighlightsTest();
   console.log(`[${process.env.TARGET || 'extension'}] RESULT: ALL PASS`);
   process.exit(0);
 })();

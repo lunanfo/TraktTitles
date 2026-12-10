@@ -42,6 +42,7 @@ Trakt 网页（app.trakt.tv）中：
    - Dashboard 的 **Up Next**（`components/media/OnDeckCard.svelte` → `PosterCard.svelte`）把「集号 + 集名」拼成**一个文本节点**（`3x03 集名`，h3 里没有 `.number` span），替换时要用正则保留 `S2E01` / `3x03` / `3x03 (669)` / `Special 2` 前缀，否则界面上只剩中文集名；卡片下面的剧名小行是 `a.show-link`（不是 `a.show`），也要翻译。
    - **Watching Now** 条（`components/users/WatchingNowBar.svelte`）：`p.what > a` 里 `<strong>` 是剧名/片名，`.episode-title` 是带引号的集名（`"Eyes on the Inside"`），`.sxe` 的集号不动；替换集名时要用 `ogPreserveQuotes` 保留原引号，`who-text` 的 UI 文案不动。
    - Dashboard 的 **Upcoming Schedule**（`components/dashboard/SchedulePanel.svelte`）不走 h3：周视图的剧名是 `a.show`，焦点卡片是 `.schedule h4 > a`，日程里的集名在 `.schedule .episodes a[href*="/episodes/"]`（结构 `<a><b>3x04</b> 集名</a>`，只改文本节点），电影那行是 `.schedule .episodes .tagline`（Trakt tagline）。日期标题 `h3`（Today / Tomorrow + 日期）是界面文案，不能动。
+   - **Circle / People you follow** 区域：顶部焦点横幅的剧名/片名在 `article.banner h4.title > a[href]`，关注者详情浮层弹窗里的标题在 `div.panel[id^="social-"] header h4 > a[href]`，与 `.schedule h4 a[href]` 一并处理。
    - **个人主页 / History / Progress**（`/users/:user`、`/history`、`/progress`）：
      - Stats 统计卡片（`.boxes .box`）：`Last Watched` 的剧名与集名在 `.title a` 下的 `h3/h4 > span.text`（集名带 `<b>1x07</b>` 前缀）；`Shows Finished` 底部 `Latest:` 剧名在 `.foot a > b`。
      - 剧集海报卡（`article.poster-card`，用于 Recently Watched Episodes、Comments、History）：主标题 `h3` 为分集名，剧名在紧邻的 `.titles a.titles-link[href^="/shows/"] > span.subtitle`（必须先确认主标题链接含 `/seasons/`，避免误改电影观看时间或 Most Watched 统计行）；海报悬停 `.poster-wrapper .tooltip-box` 里的 `.tip-show` 与 `b.number` 所在行一并汉化。

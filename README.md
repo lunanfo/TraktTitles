@@ -1,6 +1,6 @@
 # Trakt Titles
 
-[![Version](https://img.shields.io/badge/version-1.4.6-blue?style=flat-square)](https://github.com/lunanfo/TraktTitles)
+[![Version](https://img.shields.io/badge/version-1.4.7-blue?style=flat-square)](https://github.com/lunanfo/TraktTitles)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
 [![Install Tampermonkey](https://img.shields.io/badge/Install-Tampermonkey-red?style=flat-square&logo=tampermonkey)](https://github.com/lunanfo/TraktTitles/raw/main/userscript/TraktTitles.user.js)
 

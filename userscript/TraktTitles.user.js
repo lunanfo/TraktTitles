@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Trakt Titles
 // @namespace    trakt-titles
-// @version      1.4.6
+// @version      1.4.7
 // @description  Restores missing titles on Trakt poster-only cards.
 // @author       lunanfo
 // @homepageURL  https://github.com/lunanfo/TraktTitles
@@ -1746,7 +1746,9 @@
       ogApplyTitle(anchor, `${entry.type}:${entry.slug}`, data, { tooltip: true });
     });
 
-    document.querySelectorAll('.schedule h4 a[href]').forEach((anchor) => {
+    document.querySelectorAll(
+      '.schedule h4 a[href], article.banner h4.title a[href], div.panel[id^="social-"] header h4 a[href]'
+    ).forEach((anchor) => {
       const entry = ogEntryFromHref(anchor.getAttribute('href'));
       if (!entry || entry.season != null) return;
       const data = ensureOgMedia(entry.type, entry.slug);
