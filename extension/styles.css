@@ -110,6 +110,10 @@
     color: var(--color-text-secondary, #999) !important;
 }
 
+.discover-spotlight-content > .discover-spotlight-overview.trakt-helper-discover-original-overview {
+    display: none !important;
+}
+
 /* ---------------------------------------------------------------------------
    og.trakt.tv（OG Redux：经典 Trakt 界面重制版）
    卡片 / 焦点位的标题常常是英文 logo 图，有中文译名时把它换成中文文本
@@ -131,6 +135,53 @@
     text-transform: none !important;
     text-shadow: inherit !important;
     color: inherit !important;
+}
+
+.trakt-helper-og-title.trakt-helper-og-title-hidden,
+.trakt-helper-og-text-wrap.trakt-helper-og-title-hidden {
+    display: none !important;
+}
+
+.trakt-helper-og-tmdb-logo {
+    display: block !important;
+    max-inline-size: var(--trimmed-logo-width, 100%) !important;
+    max-block-size: var(--trimmed-logo-height, none) !important;
+    margin-block: var(--trimmed-logo-margin-start, 0) var(--trimmed-logo-margin-end, 0) !important;
+    object-fit: contain !important;
+    object-position: left bottom !important;
+    filter: var(--trimmed-logo-filter, none) !important;
+}
+
+.trakt-helper-og-tmdb-logo.trakt-helper-og-tmdb-logo-text {
+    display: inline-block !important;
+    max-inline-size: 100% !important;
+    max-block-size: 3.2em !important;
+    margin-block: 0 !important;
+    margin-inline-end: 0.35em !important;
+    object-position: left center !important;
+    vertical-align: middle !important;
+}
+
+/* Discover 轮播的 h2 高度固定且 overflow:hidden；中文 Logo 必须按槽位高度缩放，否则顶部会被裁掉。 */
+section.hero h2.name > img.trakt-helper-og-tmdb-logo,
+section.chart-hero h2.name > img.trakt-helper-og-tmdb-logo {
+    max-block-size: 100% !important;
+    margin-block: 0 !important;
+    align-self: flex-end !important;
+}
+
+/* Discover Upcoming Premieres 等 logo-mode 剧照卡：
+   绝对定位居中并限制最大宽高，防止不同比例的 TMDB Logo 撑破卡片或遮挡角标。 */
+div.fanart.logo-mode a.image-link > img.trakt-helper-og-tmdb-overlay-logo {
+    position: absolute !important;
+    inset: 0 !important;
+    margin: auto !important;
+    max-inline-size: 76% !important;
+    max-block-size: 55% !important;
+    inline-size: auto !important;
+    block-size: auto !important;
+    object-fit: contain !important;
+    pointer-events: none !important;
 }
 
 /* 详情页 / 榜单 / Discover 焦点位的英文原名行：

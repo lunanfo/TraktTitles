@@ -35,6 +35,26 @@ function ask(dom, requestId = 'req-1') {
   });
 }
 
+function askTmdb(dom, requestId = 'tmdb-1') {
+  return new Promise((resolve) => {
+    const onMessage = (event) => {
+      const message = event.data;
+      if (!message || message.type !== 'trakt-titles:tmdb-logo-response') return;
+      if (message.requestId !== requestId) return;
+      dom.window.removeEventListener('message', onMessage);
+      resolve(message.response);
+    };
+    dom.window.addEventListener('message', onMessage);
+    dom.window.postMessage({
+      type: 'trakt-titles:request-tmdb-logo',
+      requestId,
+      mediaType: 'movie',
+      slug: 'clayface-2026',
+      traktApiKey: 'trakt-client-id',
+    }, dom.window.location.origin);
+  });
+}
+
 (async () => {
   // 1. 扩展被卸载/失效：chrome 不存在，不能抛未捕获异常，要回一条错误。
   let dom = setup(undefined);
@@ -79,6 +99,28 @@ function ask(dom, requestId = 'req-1') {
   assert.strictEqual(calls[0].path, '/shows/severance/translations/zh');
   assert.strictEqual(calls[0].apiKey, 'client-id');
   assert.strictEqual(calls[0].token, 'user-token');
+
+  // 5. TMDB Logo 请求走独立响应通道，不能和译名响应混淆。
+  const tmdbCalls = [];
+  dom = setup({
+    runtime: {
+      id: 'extension-id',
+      lastError: null,
+      sendMessage(message, callback) {
+        tmdbCalls.push(message);
+        callback({ ok: true, logoUrl: 'https://image.tmdb.org/t/p/original/zh-logo.png' });
+      },
+    },
+  });
+  response = await askTmdb(dom);
+  assert.strictEqual(response.ok, true);
+  assert.strictEqual(response.logoUrl, 'https://image.tmdb.org/t/p/original/zh-logo.png');
+  assert.strictEqual(tmdbCalls.length, 1);
+  assert.strictEqual(tmdbCalls[0].type, 'trakt-titles:fetch-tmdb-logo');
+  assert.strictEqual(tmdbCalls[0].mediaType, 'movie');
+  assert.strictEqual(tmdbCalls[0].slug, 'clayface-2026');
+  assert.strictEqual(tmdbCalls[0].traktApiKey, 'trakt-client-id');
+  assert.strictEqual(tmdbCalls[0].tmdbApiKey, undefined);
 
   console.log('[bridge] RESULT: ALL PASS');
   process.exit(0);

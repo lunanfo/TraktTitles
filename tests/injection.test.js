@@ -1070,7 +1070,8 @@ async function runTvTimeRegionalFallbackTest() {
 
   const calls = [];
   dom.window.fetch = (url) => {
-    calls.push(String(url));
+    const target = String(url);
+    calls.push(target);
     return Promise.resolve({
       ok: true,
       status: 200,
@@ -1475,6 +1476,161 @@ async function runOgTrendingTest() {
   assert.strictEqual(tulsa.querySelectorAll('img.trakt-helper-og-logo-hidden').length, 1);
 }
 
+async function runOgTmdbLogoTest() {
+  const dom = new JSDOM(`<!doctype html><html lang="en"><body>
+    <article class="fanart-card">
+      <div class="title-wrapper">
+        <h3 class="title-logo"><a class="titles-link" href="/shows/tulsa-king"><img class="trimmed-logo" src="trakt-logo.webp" alt="Tulsa King"></a></h3>
+      </div>
+    </article>
+    <article class="fanart-card">
+      <div class="title-wrapper">
+        <h3><a class="titles-link" href="/movies/the-matrix-1999">The Matrix</a><span class="year">1999</span></h3>
+      </div>
+    </article>
+    <div class="plain-title">
+      <h3><a href="/shows/law-and-order">Law &amp; Order</a></h3>
+    </div>
+  </body></html>`, {
+    url: 'https://og.trakt.tv/shows/trending',
+    runScripts: 'outside-only',
+    pretendToBeVisual: true,
+  });
+
+  const calls = [];
+  dom.window.fetch = (url) => {
+    const target = String(url);
+    calls.push(target);
+    let body = {};
+    if (target.includes('/shows/tulsa-king/translations/zh')) {
+      body = [{ language: 'zh', country: 'cn', title: '塔尔萨之王' }];
+    } else if (target.includes('/movies/the-matrix-1999/translations/zh')) {
+      body = [{ language: 'zh', country: 'cn', title: '黑客帝国' }];
+    } else if (target.includes('/shows/law-and-order/translations/zh')) {
+      body = [{ language: 'zh', country: 'cn', title: '法律与秩序' }];
+    } else if (target.includes('/shows/tulsa-king?extended=full')) {
+      body = { ids: { trakt: 128546, tmdb: 118357 } };
+    } else if (target.includes('/movies/the-matrix-1999?extended=full')) {
+      body = { ids: { trakt: 481, tmdb: 603 } };
+    } else if (target.includes('api.themoviedb.org/3/tv/118357/images')) {
+      body = {
+        logos: [
+          { iso_639_1: 'en', file_path: '/english.png', vote_average: 9 },
+          { iso_639_1: 'zh', file_path: '/chinese.png', vote_average: 8 },
+          { iso_639_1: 'zh-CN', file_path: '/chinese-cn.png', vote_average: 7 },
+        ],
+      };
+    } else if (target.includes('api.themoviedb.org/3/movie/603/images')) {
+      body = {
+        logos: [
+          { iso_639_1: 'en', file_path: '/matrix-en.png', vote_average: 9 },
+          { iso_639_1: 'zh', file_path: '/matrix-zh.png', vote_average: 8 },
+        ],
+      };
+    }
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve(body),
+      clone() { return this; },
+    });
+  };
+
+  // 模拟油猴桥：TMDB Key 保存在桥自己的持久存储里，不经过页面消息。
+  dom.window.__gmBridge = (message, callback) => {
+    if (message.type === 'trakt-titles:fetch-translations') {
+      dom.window.fetch(`https://api.trakt.tv${message.path}`)
+        .then((response) => response.json())
+        .then((translations) => callback({ ok: true, translations }));
+      return true;
+    }
+    if (message.type === 'trakt-titles:fetch-tmdb-logo') {
+      assert.strictEqual(message.tmdbApiKey, undefined, 'the TMDB key stays outside page messages');
+      dom.window.fetch(
+        `https://api.trakt.tv/${message.mediaType}s/${encodeURIComponent(message.slug)}?extended=full`
+      ).then((response) => response.json()).then((media) => {
+        const kind = message.mediaType === 'movie' ? 'movie' : 'tv';
+        return dom.window.fetch(
+          `https://api.themoviedb.org/3/${kind}/${media.ids.tmdb}/images`
+          + '?include_image_language=zh%2Cnull&api_key=test-tmdb-key'
+        );
+      }).then((response) => response.json()).then((images) => {
+        const chinese = images.logos
+          .filter((logo) => logo.iso_639_1 === 'zh')
+          .sort((a, b) => b.vote_average - a.vote_average)[0];
+        callback({
+          ok: true,
+          logoUrl: `https://image.tmdb.org/t/p/original${chinese.file_path}`,
+        });
+      });
+      return true;
+    }
+    callback({ ok: false, error: 'unexpected request' });
+    return false;
+  };
+
+  evalSourceWithApiKey(dom);
+
+  const doc = dom.window.document;
+  const title = doc.querySelector('h3');
+  const tmdbLogo = () => title.querySelector('img.trakt-helper-og-tmdb-logo');
+  const textTitle = doc.querySelectorAll('h3')[1];
+  const textLogo = () => textTitle.querySelector('img.trakt-helper-og-tmdb-logo');
+  const plainTitle = doc.querySelector('.plain-title h3');
+  for (let i = 0; i < 80 && (
+    !tmdbLogo()
+    || !textLogo()
+    || plainTitle.textContent.trim() !== '法律与秩序'
+  ); i++) await wait(50);
+
+  assert(tmdbLogo(), 'a Chinese TMDB logo replaces the English Trakt logo');
+  assert.strictEqual(tmdbLogo().getAttribute('src'), 'https://image.tmdb.org/t/p/original/chinese.png');
+  assert.strictEqual(tmdbLogo().getAttribute('alt'), '塔尔萨之王');
+  assert(
+    title.querySelector('img.trimmed-logo:not(.trakt-helper-og-tmdb-logo)')
+      .classList.contains('trakt-helper-og-logo-hidden'),
+    'the English Trakt logo stays hidden'
+  );
+  assert(
+    title.querySelector('.trakt-helper-og-title').classList.contains('trakt-helper-og-title-hidden'),
+    'the text fallback is hidden once the Chinese logo loads'
+  );
+  assert(textLogo(), 'a Chinese logo is also inserted for a text-only card title');
+  assert.strictEqual(textLogo().getAttribute('src'), 'https://image.tmdb.org/t/p/original/matrix-zh.png');
+  assert(textLogo().classList.contains('trakt-helper-og-tmdb-logo-text'));
+  assert.strictEqual(textLogo().parentElement, textTitle.querySelector('a.titles-link'));
+  assert(
+    textLogo().previousElementSibling.classList.contains('trakt-helper-og-text-wrap'),
+    'the logo follows the hidden fallback text inside the title link'
+  );
+  assert.strictEqual(textTitle.querySelector('.year').textContent, '1999', 'the year stays after text-title logo injection');
+  assert.strictEqual(
+    textTitle.querySelector('.trakt-helper-og-text-wrap').textContent,
+    '黑客帝国',
+    'the localized text remains as a fallback'
+  );
+  assert(
+    textTitle.querySelector('.trakt-helper-og-text-wrap').classList.contains('trakt-helper-og-title-hidden'),
+    'the fallback text is hidden while the text-only logo is visible'
+  );
+  assert.strictEqual(plainTitle.textContent.trim(), '法律与秩序');
+  assert.strictEqual(
+    plainTitle.querySelector('img.trakt-helper-og-tmdb-logo'),
+    null,
+    'non-poster inline headings stay text-only'
+  );
+  await wait(300);
+  assert.strictEqual(textTitle.querySelectorAll('.trakt-helper-og-text-wrap').length, 1);
+  assert.strictEqual(textTitle.querySelectorAll('img.trakt-helper-og-tmdb-logo').length, 1);
+  assert.ok(calls.some((url) => url.includes('api.themoviedb.org/3/tv/118357/images')));
+  assert.ok(calls.some((url) => url.includes('api.themoviedb.org/3/movie/603/images')));
+  assert.ok(calls.some((url) => url.includes('api_key=test-tmdb-key')));
+  assert(
+    styleSource.includes('section.hero h2.name > img.trakt-helper-og-tmdb-logo'),
+    'Discover hero logos are constrained to the fixed title slot'
+  );
+}
+
 async function runOgDetailTest() {
   const dom = new JSDOM(`<!doctype html><html lang="en"><body>
     <section class="summary-frame">
@@ -1486,6 +1642,7 @@ async function runOgDetailTest() {
       </div></div></div>
     </section>
     <section class="fanart-header">
+      <div class="title-tags"><a href="/movies/the-matrix-1999">The Matrix</a></div>
       <div class="summary"><div class="summary-title">
         <h1>The Matrix <span class="year">1999</span> <span class="certification">R</span></h1>
       </div></div>
@@ -1498,7 +1655,26 @@ async function runOgDetailTest() {
 
   const calls = [];
   dom.window.fetch = (url) => {
-    calls.push(String(url));
+    const target = String(url);
+    calls.push(target);
+    if (target.includes('/movies/the-matrix-1999?extended=full')) {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({ ids: { trakt: 481, tmdb: 603 } }),
+        clone() { return this; },
+      });
+    }
+    if (target.includes('api.themoviedb.org/3/movie/603/images')) {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({
+          logos: [{ iso_639_1: 'zh', file_path: '/matrix-detail-zh.png', vote_average: 8 }],
+        }),
+        clone() { return this; },
+      });
+    }
     return Promise.resolve({
       ok: true,
       status: 200,
@@ -1513,12 +1689,61 @@ async function runOgDetailTest() {
     });
   };
 
+  dom.window.__gmBridge = (message, callback) => {
+    if (message.type === 'trakt-titles:fetch-translations') {
+      dom.window.fetch(`https://api.trakt.tv${message.path}`)
+        .then((response) => response.json())
+        .then((translations) => callback({ ok: true, translations }));
+      return true;
+    }
+    if (message.type === 'trakt-titles:fetch-tmdb-logo') {
+      dom.window.fetch(
+        `https://api.trakt.tv/${message.mediaType}s/${encodeURIComponent(message.slug)}?extended=full`
+      ).then((response) => response.json()).then((media) => {
+        return dom.window.fetch(
+          `https://api.themoviedb.org/3/${message.mediaType}/${media.ids.tmdb}/images`
+        );
+      }).then((response) => response.json()).then((images) => {
+        const chinese = images.logos.find((logo) => logo.iso_639_1 === 'zh');
+        callback({
+          ok: Boolean(chinese),
+          logoUrl: chinese ? `https://image.tmdb.org/t/p/original${chinese.file_path}` : null,
+        });
+      });
+      return true;
+    }
+    callback({ ok: false, error: 'unexpected request' });
+    return false;
+  };
+
   evalSourceWithApiKey(dom);
-  await wait(1500);
 
   const doc = dom.window.document;
   const h1 = doc.querySelector('.summary-title h1');
-  assert.strictEqual(h1.firstChild.nodeValue.trim(), '黑客帝国', 'movie title is localized');
+  const breadcrumb = doc.querySelector('.title-tags a');
+  const detailLogo = () => h1.querySelector('img.trakt-helper-og-tmdb-logo');
+  for (let i = 0; i < 80 && !detailLogo(); i++) await wait(50);
+
+  assert(detailLogo(), 'the detail-page text title is replaced by a TMDB Chinese logo');
+  assert.strictEqual(detailLogo().getAttribute('src'), 'https://image.tmdb.org/t/p/original/matrix-detail-zh.png');
+  assert(detailLogo().classList.contains('trakt-helper-og-tmdb-logo-text'));
+  assert.strictEqual(detailLogo().parentElement, h1, 'the detail logo is inserted next to the title, not inside certification links');
+  assert.strictEqual(detailLogo().nextElementSibling, h1.querySelector('.year'), 'the detail logo stays before the year and badges');
+  assert.strictEqual(breadcrumb.textContent, '黑客帝国');
+  assert.strictEqual(
+    breadcrumb.querySelector('img.trakt-helper-og-tmdb-logo'),
+    null,
+    'small breadcrumb titles never receive a large logo'
+  );
+  assert.strictEqual(
+    h1.querySelector('.trakt-helper-og-text-wrap').textContent.trim(),
+    '黑客帝国',
+    'the localized detail title stays available as the text fallback'
+  );
+  assert(
+    h1.querySelector('.trakt-helper-og-text-wrap').classList.contains('trakt-helper-og-title-hidden'),
+    'the detail-page fallback text is hidden while the logo is visible'
+  );
   assert.strictEqual(h1.querySelector('.year').textContent, '1999', 'year stays');
   assert.strictEqual(h1.querySelector('.certification').textContent, 'R', 'certification stays');
 
@@ -2645,6 +2870,389 @@ async function runOgCircleHighlightsTest() {
   assert.strictEqual(standoutPopoverLink.getAttribute('title'), '夜曲 (Nocturne)');
 }
 
+// tvtime.trakt.tv 扩展模块覆盖：
+// - 右侧栏「即将播出」（a.airing-soon-entry）
+// - 电影待看清单卡片简介（p.media-row-subtitle）
+// - 发现页焦点位简介（p.discover-spotlight-overview，切作品时同步切换且不和 Svelte 打架）
+// - 个人资料「最近观看」（a.recent-card）、「动态」与「进度」（a.profile-list-row）
+// - 剧集详情页分集行（li.episode-row）
+// - sessionStorage 会话缓存持久化
+async function runTvTimeExtendedComponentsTest() {
+  const dom = new JSDOM(`<!doctype html><html lang="zh-cn"><body>
+    <aside class="watchlist-rail">
+      <section class="airing-soon">
+        <a class="airing-soon-entry" href="/shows/nocturne/seasons/1/episodes/8">
+          <span class="airing-soon-text">
+            <span class="airing-soon-title">Nocturne</span>
+            <span class="airing-soon-meta">S01 E08 · Apple TV</span>
+          </span>
+          <time class="airing-soon-time">21:00</time>
+        </a>
+      </section>
+    </aside>
+
+    <article class="media-row movie-watchlist-row">
+      <div class="media-row-body">
+        <a class="media-row-title" href="/movies/deadpool-2016" aria-label="Deadpool">Deadpool</a>
+        <p class="media-row-meta">2016 · 1h 48m</p>
+        <p class="media-row-subtitle">The origin story of former Special Forces operative Wade Wilson.</p>
+      </div>
+    </article>
+
+    <div class="discover-spotlight-content">
+      <span class="discover-spotlight-eyebrow">热门剧集</span>
+      <a class="discover-spotlight-title" href="/shows/bad-monkey">Bad Monkey</a>
+      <span class="discover-spotlight-meta">2024</span>
+      <p class="discover-spotlight-overview">A detective turned restaurant inspector in Southern Florida.</p>
+    </div>
+
+    <div class="recent-row">
+      <a class="recent-card recent-ep" href="/shows/nocturne/seasons/1/episodes/7">
+        <span class="recent-title">Nocturne</span>
+        <span class="recent-detail">第 1 季 • 第 7 集 - Grey Skies · 5天</span>
+      </a>
+      <a class="recent-card recent-movie" href="/movies/deadpool-2016">
+        <span class="recent-title">Deadpool</span>
+        <span class="recent-detail">2016 · 5天</span>
+      </a>
+    </div>
+
+    <div class="activity-card">
+      <a class="profile-list-row activity-row" href="/shows/solo-leveling/seasons/1/episodes/13">
+        <span class="profile-list-text">
+          <span class="profile-list-heading">
+            <span class="profile-list-title">Solo Leveling</span>
+            <span class="activity-rating">3.5</span>
+          </span>
+          <span class="profile-list-subtitle">第 1 季 • 第 13 集 - You Aren't E-Rank, Are You</span>
+        </span>
+      </a>
+    </div>
+
+    <div class="progress-card">
+      <a class="profile-list-row progress-row" href="/shows/ninja-kamui">
+        <span class="profile-list-text">
+          <span class="profile-list-heading">
+            <span class="profile-list-title">Ninja Kamui</span>
+            <span class="progress-count">12 / 13</span>
+          </span>
+        </span>
+      </a>
+    </div>
+
+    <ul>
+      <li class="episode-row">
+        <a class="episode-link" href="/shows/nocturne/seasons/1/episodes/7">
+          <div class="episode-text">
+            <span class="episode-title">Grey Skies</span>
+            <span class="episode-meta"><span class="episode-number">E7</span></span>
+          </div>
+        </a>
+      </li>
+    </ul>
+  </body></html>`, {
+    url: 'https://tvtime.trakt.tv/profile/me',
+    runScripts: 'outside-only',
+  });
+
+  const calls = [];
+  dom.window.fetch = (url) => {
+    const target = String(url);
+    calls.push(target);
+    let body = [];
+    if (target.includes('/shows/nocturne/seasons/1/episodes/7/translations/')) {
+      body = [{ language: 'zh', country: 'cn', title: '灰暗天空' }];
+    } else if (target.includes('/shows/nocturne/translations/')) {
+      body = [{ language: 'zh', country: 'cn', title: '夜曲' }];
+    } else if (target.includes('/movies/deadpool-2016/translations/')) {
+      body = [{ language: 'zh', country: 'cn', title: '死侍', overview: '前特种部队成员韦德·威尔逊的起源故事。' }];
+    } else if (target.includes('/shows/bad-monkey/translations/')) {
+      body = [{ language: 'zh', country: 'cn', title: '坏猴子', overview: '南佛罗里达一名被降职为餐厅检查员的侦探。' }];
+    } else if (target.includes('/shows/solo-leveling/seasons/1/episodes/13/translations/')) {
+      body = [{ language: 'zh', country: 'cn', title: '你不是E级吧' }];
+    } else if (target.includes('/shows/solo-leveling/translations/')) {
+      body = [{ language: 'zh', country: 'cn', title: '我独自升级' }];
+    } else if (target.includes('/shows/ninja-kamui/translations/')) {
+      body = [{ language: 'zh', country: 'cn', title: '忍者神威' }];
+    }
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body), clone() { return this; } });
+  };
+
+  evalSourceWithApiKey(dom);
+
+  const doc = dom.window.document;
+  const airingTitle = doc.querySelector('.airing-soon-title');
+  const movieOverview = doc.querySelector('.movie-watchlist-row p.media-row-subtitle');
+  const recentDetail = doc.querySelector('.recent-ep .recent-detail');
+  const activitySubtitle = doc.querySelector('.activity-row .profile-list-subtitle');
+  const progressTitle = doc.querySelector('.progress-row .profile-list-title');
+  const epRowTitle = doc.querySelector('.episode-row .episode-title');
+
+  for (let i = 0; i < 80 && (
+    airingTitle.textContent !== '夜曲'
+    || movieOverview.textContent !== '前特种部队成员韦德·威尔逊的起源故事。'
+    || recentDetail.textContent !== '第 1 季 • 第 7 集 - 灰暗天空 · 5天'
+    || activitySubtitle.textContent !== '第 1 季 • 第 13 集 - 你不是E级吧'
+    || progressTitle.textContent !== '忍者神威'
+    || epRowTitle.textContent !== '灰暗天空'
+  ); i++) {
+    await wait(50);
+  }
+
+  assert.strictEqual(airingTitle.textContent, '夜曲', 'airing-soon sidebar show title is localized');
+  assert.strictEqual(airingTitle.getAttribute('title'), '夜曲 (Nocturne)');
+  assert.strictEqual(doc.querySelector('.movie-watchlist-row .media-row-title').textContent, '死侍');
+  assert.strictEqual(movieOverview.textContent, '前特种部队成员韦德·威尔逊的起源故事。', 'movie watchlist overview is localized');
+
+  const spotlightOverview = doc.querySelector('.trakt-helper-discover-localized-overview');
+  const origSpotlightOverview = doc.querySelector('p.discover-spotlight-overview:not(.trakt-helper-discover-localized-overview)');
+  assert.ok(spotlightOverview, 'discover spotlight localized overview node is inserted');
+  assert.strictEqual(spotlightOverview.textContent, '南佛罗里达一名被降职为餐厅检查员的侦探。');
+  assert.ok(origSpotlightOverview.classList.contains('trakt-helper-discover-original-overview'), 'original spotlight overview is hidden without mutating Svelte text');
+
+  assert.strictEqual(doc.querySelector('.recent-ep .recent-title').textContent, '夜曲');
+  assert.strictEqual(recentDetail.textContent, '第 1 季 • 第 7 集 - 灰暗天空 · 5天', 'recent episode line preserves prefix and relative time');
+  assert.strictEqual(doc.querySelector('.recent-movie .recent-title').textContent, '死侍');
+  assert.strictEqual(doc.querySelector('.recent-movie .recent-detail').textContent, '2016 · 5天', 'movie year/time detail stays intact');
+
+  assert.strictEqual(doc.querySelector('.activity-row .profile-list-title').textContent, '我独自升级');
+  assert.strictEqual(activitySubtitle.textContent, '第 1 季 • 第 13 集 - 你不是E级吧', 'activity subtitle preserves season/episode prefix');
+  assert.strictEqual(progressTitle.textContent, '忍者神威');
+  assert.strictEqual(epRowTitle.textContent, '灰暗天空', 'season episode row title is localized');
+
+  // 确认持久化到 sessionStorage
+  await wait(350);
+  const stored = JSON.parse(dom.window.sessionStorage.getItem('trakt_tvtime_locale_cache') || '{}');
+  assert.strictEqual(stored.media['zh:cn|movie:deadpool-2016'].title, '死侍', 'tvtime media cache persists to sessionStorage');
+  assert.strictEqual(stored.episode['zh:cn|show:nocturne:1:7'], '灰暗天空', 'tvtime episode cache persists to sessionStorage');
+}
+
+// tvtime.trakt.tv 并发限流、离屏历史延迟加载、以及 429 不缓存 null 恢复测试。
+async function runTvTimeRateLimitAndConcurrencyTest() {
+  const historyRows = Array.from({ length: 6 }, (_, i) => `
+    <article class="media-row offscreen-history" data-variant="history">
+      <div class="media-row-body">
+        <a class="media-row-title" href="/movies/history-${i}" aria-label="History ${i}">History ${i}</a>
+      </div>
+    </article>`).join('');
+  const visibleRows = Array.from({ length: 8 }, (_, i) => `
+    <article class="media-row visible-watchlist">
+      <div class="media-row-body">
+        <a class="media-row-title" href="/movies/visible-${i}" aria-label="Visible ${i}">Visible ${i}</a>
+      </div>
+    </article>`).join('');
+
+  const dom = new JSDOM(`<!doctype html><html lang="zh-cn"><body>${historyRows}${visibleRows}</body></html>`, {
+    url: 'https://tvtime.trakt.tv/movies/watchlist',
+    runScripts: 'outside-only',
+  });
+
+  // 模拟真实浏览器视口：historyRows 在视口上方很远处，visibleRows 在当前视口内。
+  Object.defineProperty(dom.window, 'innerHeight', { value: 800, configurable: true });
+  dom.window.document.querySelectorAll('.offscreen-history').forEach((el) => {
+    el.getBoundingClientRect = () => ({ top: -2500, bottom: -2300, left: 0, right: 300, width: 300, height: 200 });
+  });
+  dom.window.document.querySelectorAll('.visible-watchlist').forEach((el, idx) => {
+    el.getBoundingClientRect = () => ({ top: idx * 80, bottom: idx * 80 + 70, left: 0, right: 300, width: 300, height: 70 });
+  });
+
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const requested = [];
+  let visible0Attempts = 0;
+
+  dom.window.fetch = (url) => {
+    const target = String(url);
+    requested.push(target);
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+
+    return new Promise((resolve) => {
+      setTimeout(() => {
+        inFlight -= 1;
+        if (target.includes('/movies/visible-0/translations/')) {
+          visible0Attempts += 1;
+          // 前两次都 429，模拟超出单次内置重试，验证不会缓存成 null 且冷却后恢复。
+          if (visible0Attempts <= 2) {
+            resolve({
+              ok: false,
+              status: 429,
+              headers: { get: (k) => (k.toLowerCase() === 'retry-after' ? '0' : '') },
+              json: () => Promise.resolve({}),
+              clone() { return this; },
+            });
+            return;
+          }
+        }
+        const match = target.match(/\/movies\/(visible|history)-(\d+)\//);
+        const label = match ? `译名${match[1]}-${match[2]}` : '';
+        resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve(label ? [{ language: 'zh', country: 'cn', title: label }] : []),
+          clone() { return this; },
+        });
+      }, 20);
+    });
+  };
+
+  evalSourceWithApiKey(dom);
+
+  const doc = dom.window.document;
+  const visibleTitles = [...doc.querySelectorAll('.visible-watchlist .media-row-title')];
+  for (let i = 0; i < 80 && visibleTitles.some((el, idx) => el.textContent !== `译名visible-${idx}`); i++) {
+    await wait(50);
+  }
+
+  assert.ok(maxInFlight <= 4, `tvtime concurrency must be bounded (got maxInFlight=${maxInFlight})`);
+  assert.ok(
+    !requested.some((u) => u.includes('/movies/history-')),
+    'far-offscreen history rows are deferred until scrolled near the viewport'
+  );
+  assert.strictEqual(visibleTitles[0].textContent, '译名visible-0', '429 transient failure recovers instead of caching null');
+  assert.strictEqual(visibleTitles[7].textContent, '译名visible-7', 'all visible watchlist rows are localized');
+}
+
+// OG Redux TMDB Logo 投放范围与 Discover Upcoming Premieres 测试：
+// 1. 竖版 poster-card 标题位于海报下方（非海报叠层），不使用 TMDB Logo 替换；
+// 2. Discover Upcoming Premieres（div.fanart.logo-mode）直接把 img.logo 叠在剧照上，
+//    需替换为 TMDB 对应语言的 Logo，并不往 .hidden-title 里塞多余 Logo；
+// 3. 当扩展设置关闭 Logo 替换（tmdb-logo-disabled）时，不替换且停止后续请求。
+async function runOgTmdbLogoPlacementAndPremieresTest() {
+  const dom = new JSDOM(`<!doctype html><html lang="en"><body>
+    <article class="poster-card below-poster">
+      <div class="poster-wrapper"><a class="poster" href="/shows/the-night-agent"></a></div>
+      <div class="titles">
+        <a class="titles-link" href="/shows/the-night-agent"><h3>The Night Agent</h3></a>
+      </div>
+    </article>
+
+    <section id="premieres" class="premieres">
+      <ul class="grid">
+        <li class="card">
+          <article class="fanart-card with-icons">
+            <div class="fanart logo-mode">
+              <a class="image-link" href="/shows/harry-potter">
+                <img class="image" src="https://media.trakt.tv/shows/204167/medium/fanart.webp">
+                <img class="logo svelte-pd37v7" alt="" src="https://media.trakt.tv/shows/204167/medium/logo.webp">
+                <span class="shadow-base"></span>
+              </a>
+              <div class="titles">
+                <div class="title-wrapper hidden-title">
+                  <h3><a class="titles-link" href="/shows/harry-potter">Harry Potter</a></h3>
+                </div>
+              </div>
+            </div>
+          </article>
+        </li>
+      </ul>
+    </section>
+  </body></html>`, {
+    url: 'https://og.trakt.tv/discover',
+    runScripts: 'outside-only',
+    pretendToBeVisual: true,
+  });
+
+  const tmdbRequests = [];
+  dom.window.fetch = (url) => {
+    const target = String(url);
+    let body = [];
+    if (target.includes('/shows/the-night-agent/translations/zh')) {
+      body = [{ language: 'zh', country: 'cn', title: '暗夜情报员' }];
+    } else if (target.includes('/shows/harry-potter/translations/zh')) {
+      body = [{ language: 'zh', country: 'cn', title: '哈利·波特' }];
+    }
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body), clone() { return this; } });
+  };
+
+  dom.window.__gmBridge = (message, callback) => {
+    if (message.type === 'trakt-titles:fetch-translations') {
+      dom.window.fetch(`https://api.trakt.tv${message.path}`)
+        .then((r) => r.json())
+        .then((translations) => callback({ ok: true, translations }));
+      return true;
+    }
+    if (message.type === 'trakt-titles:fetch-tmdb-logo') {
+      tmdbRequests.push(message);
+      if (message.slug === 'harry-potter') {
+        callback({ ok: true, logoUrl: 'https://image.tmdb.org/t/p/original/hp-zh.png' });
+      } else {
+        callback({ ok: true, logoUrl: 'https://image.tmdb.org/t/p/original/other.png' });
+      }
+      return true;
+    }
+    return false;
+  };
+
+  evalSourceWithApiKey(dom);
+
+  const doc = dom.window.document;
+  const posterTitle = doc.querySelector('.below-poster h3');
+  const overlayLogo = () => doc.querySelector('#premieres a.image-link img.trakt-helper-og-tmdb-overlay-logo');
+  for (let i = 0; i < 80 && (posterTitle.textContent.trim() !== '暗夜情报员' || !overlayLogo()); i++) {
+    await wait(50);
+  }
+
+  assert.strictEqual(posterTitle.textContent.trim(), '暗夜情报员', 'poster-card title below poster is localized as text');
+  assert.strictEqual(posterTitle.querySelector('img'), null, 'poster-card title below poster must not be replaced by a TMDB logo');
+  assert.ok(!tmdbRequests.some((r) => r.slug === 'the-night-agent'), 'no TMDB logo request is issued for non-overlaid poster-card');
+
+  assert.ok(overlayLogo(), 'Upcoming Premieres logo-mode fanart card receives TMDB overlay logo');
+  assert.strictEqual(overlayLogo().getAttribute('src'), 'https://image.tmdb.org/t/p/original/hp-zh.png');
+  assert.ok(overlayLogo().classList.contains('logo'), 'overlay logo keeps native .logo class for centered positioning');
+  assert.ok(overlayLogo().classList.contains('svelte-pd37v7'), 'overlay logo copies Svelte scope class from original logo');
+  assert.ok(
+    styleSource.includes('div.fanart.logo-mode a.image-link > img.trakt-helper-og-tmdb-overlay-logo'),
+    'overlay logo has defensive absolute positioning and size bounds in CSS'
+  );
+  assert.ok(
+    doc.querySelector('#premieres a.image-link img.logo:not(.trakt-helper-og-tmdb-overlay-logo)')
+      .classList.contains('trakt-helper-og-logo-hidden'),
+    'original English premiere logo is hidden'
+  );
+  assert.strictEqual(
+    doc.querySelector('#premieres .hidden-title img'),
+    null,
+    'hidden-title h3 inside logo-mode card does not get a duplicate TMDB logo'
+  );
+  const hpReq = tmdbRequests.find((r) => r.slug === 'harry-potter');
+  assert.strictEqual(hpReq.language, 'zh', 'page language is forwarded for auto logo language');
+  assert.strictEqual(hpReq.country, 'cn', 'page country is forwarded for auto logo language');
+
+  // 验证 tmdb-logo-disabled 响应会立刻停止所有 TMDB Logo 请求并保留原站 Logo。
+  const domDisabled = new JSDOM(`<!doctype html><html lang="en"><body>
+    <section id="premieres"><div class="fanart logo-mode">
+      <a class="image-link" href="/shows/harry-potter">
+        <img class="logo" src="https://media.trakt.tv/shows/204167/medium/logo.webp">
+      </a>
+    </div></section>
+  </body></html>`, {
+    url: 'https://og.trakt.tv/discover',
+    runScripts: 'outside-only',
+  });
+  let disabledCalls = 0;
+  domDisabled.window.__gmBridge = (message, callback) => {
+    if (message.type === 'trakt-titles:fetch-tmdb-logo') {
+      disabledCalls += 1;
+      callback({ ok: false, code: 'tmdb-logo-disabled' });
+      return true;
+    }
+    return false;
+  };
+  evalSourceWithApiKey(domDisabled);
+  await wait(250);
+  assert.strictEqual(disabledCalls, 1, 'stops requesting TMDB logos once disabled');
+  assert.strictEqual(
+    domDisabled.window.document.querySelector('img.trakt-helper-og-tmdb-overlay-logo'),
+    null,
+    'no TMDB logo inserted when disabled'
+  );
+  assert.ok(
+    !domDisabled.window.document.querySelector('img.logo').classList.contains('trakt-helper-og-logo-hidden'),
+    'original logo stays visible when disabled'
+  );
+}
+
 (async () => {
   await runSearchTest();
   await runSmartListTest();
@@ -2668,7 +3276,10 @@ async function runOgCircleHighlightsTest() {
   await runTvTimePosterCardTest();
   await runTvTimeDiscoverSpotlightSwitchTest();
   await runTvTimeUpcomingTest();
+  await runTvTimeExtendedComponentsTest();
+  await runTvTimeRateLimitAndConcurrencyTest();
   await runOgTrendingTest();
+  await runOgTmdbLogoTest();
   await runOgDetailTest();
   await runOgEpisodeTest();
   await runOgEpisodeWithoutTranslationTest();
@@ -2685,6 +3296,7 @@ async function runOgCircleHighlightsTest() {
   await runOgProfileAndHistoryTest();
   await runOgProgressLastWatchedTest();
   await runOgCircleHighlightsTest();
+  await runOgTmdbLogoPlacementAndPremieresTest();
   console.log(`[${process.env.TARGET || 'extension'}] RESULT: ALL PASS`);
   process.exit(0);
 })();

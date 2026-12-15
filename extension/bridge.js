@@ -9,6 +9,8 @@
 
   const REQUEST_TYPE = 'trakt-titles:request-translations';
   const RESPONSE_TYPE = 'trakt-titles:translations-response';
+  const TMDB_REQUEST_TYPE = 'trakt-titles:request-tmdb-logo';
+  const TMDB_RESPONSE_TYPE = 'trakt-titles:tmdb-logo-response';
   const READY_TYPE = 'trakt-titles:bridge-ready';
   const READY_REQUEST_TYPE = 'trakt-titles:bridge-ready-request';
 
@@ -27,9 +29,9 @@
     }
   });
 
-  function respond(requestId, response) {
+  function respond(requestId, response, responseType = RESPONSE_TYPE) {
     window.postMessage({
-      type: RESPONSE_TYPE,
+      type: responseType,
       requestId,
       response: response || { ok: false },
     }, window.location.origin);
@@ -38,7 +40,10 @@
   window.addEventListener('message', (event) => {
     if (!isPageMessage(event)) return;
     const message = event.data;
-    if (!message || message.type !== REQUEST_TYPE || typeof message.requestId !== 'string') return;
+    if (!message || typeof message.requestId !== 'string') return;
+    if (message.type !== REQUEST_TYPE && message.type !== TMDB_REQUEST_TYPE) return;
+    const isTmdbRequest = message.type === TMDB_REQUEST_TYPE;
+    const responseType = isTmdbRequest ? TMDB_RESPONSE_TYPE : RESPONSE_TYPE;
 
     // 扩展被重新加载/更新/卸载后，已注入的隔离世界脚本还活着，但 chrome.runtime 已经失效。
     // 这时直接 sendMessage 会抛 "Extension context invalidated."，每个标签页都冒一条
@@ -50,18 +55,27 @@
       runtime = null;
     }
     if (!runtime || !runtime.id) {
-      respond(message.requestId, { ok: false, error: 'extension context invalidated' });
+      respond(message.requestId, { ok: false, error: 'extension context invalidated' }, responseType);
       return;
     }
 
     try {
       runtime.sendMessage(
-        {
-          type: 'trakt-titles:fetch-translations',
-          path: message.path,
-          apiKey: message.apiKey,
-          token: message.token,
-        },
+        isTmdbRequest
+          ? {
+              type: 'trakt-titles:fetch-tmdb-logo',
+              mediaType: message.mediaType,
+              slug: message.slug,
+              traktApiKey: message.traktApiKey,
+              language: message.language,
+              country: message.country,
+            }
+          : {
+              type: 'trakt-titles:fetch-translations',
+              path: message.path,
+              apiKey: message.apiKey,
+              token: message.token,
+            },
         (response) => {
           let relayed = { ok: false };
           try {
@@ -71,12 +85,16 @@
           } catch (e) {
             relayed = { ok: false, error: String(e) };
           }
-          respond(message.requestId, relayed);
+          respond(message.requestId, relayed, responseType);
         }
       );
     } catch (e) {
       // 读取 runtime 与 sendMessage 之间扩展刚好被重新加载时也会走到这里。
-      respond(message.requestId, { ok: false, error: String(e && e.message ? e.message : e) });
+      respond(
+        message.requestId,
+        { ok: false, error: String(e && e.message ? e.message : e) },
+        responseType
+      );
     }
   });
 })();

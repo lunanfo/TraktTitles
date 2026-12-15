@@ -67,13 +67,33 @@
   const MEDIA_ROW_SELECTOR = 'article.media-row';
   const POSTER_CARD_SELECTOR = '.poster-card';
   const SPOTLIGHT_TITLE_SELECTOR = '.discover-spotlight-title';
+  const AIRING_SOON_SELECTOR = 'a.airing-soon-entry';
+  const RECENT_CARD_SELECTOR = 'a.recent-card';
+  const PROFILE_LIST_ROW_SELECTOR = 'a.profile-list-row';
+  const EPISODE_ROW_SELECTOR = 'li.episode-row';
   const SPOTLIGHT_LOCALIZED_CLASS = 'trakt-helper-discover-localized-title';
+  const SPOTLIGHT_LOCALIZED_OVERVIEW_CLASS = 'trakt-helper-discover-localized-overview';
+  const SPOTLIGHT_ORIGINAL_OVERVIEW_CLASS = 'trakt-helper-discover-original-overview';
+  const TVTIME_CACHE_STORAGE_KEY = 'trakt_tvtime_locale_cache';
+  const TVTIME_CACHE_LIMIT = 1500;
+  // 限流保护：tvtime 的 Watchlist / History 页一次可能渲染上百张卡片，
+  // 且油猴/AdGuard 的本地 GM_xmlhttpRequest 代理也会对大并发直接返回 429。
+  // 控制到 4 并发 + 视口优先队列，可见卡片先出中文，不打爆 Trakt 和本地代理。
+  const TVTIME_MAX_CONCURRENT_REQUESTS = 4;
+  const TVTIME_MAX_RETRIES = 3;
   const TVTIME_TITLE_CLASSES = new Set([
     'trakt-card-title',
     'media-row-title',
     'media-row-subtitle',
     'poster-title',
     'discover-spotlight-title',
+    'discover-spotlight-overview',
+    'airing-soon-title',
+    'recent-title',
+    'recent-detail',
+    'profile-list-title',
+    'profile-list-subtitle',
+    'episode-title',
   ]);
   // 用公开 API（api.trakt.tv），**不要**用新站前端那个 apiz.trakt.tv：
   // 实测 apiz 只对 trakt.tv 自有页面放开，从 tvtime.trakt.tv 以页面身份请求会 403 Forbidden
@@ -82,6 +102,8 @@
   const TVTIME_API_ORIGIN = 'https://api.trakt.tv';
   const BRIDGE_REQUEST_TYPE = 'trakt-titles:request-translations';
   const BRIDGE_RESPONSE_TYPE = 'trakt-titles:translations-response';
+  const BRIDGE_TMDB_REQUEST_TYPE = 'trakt-titles:request-tmdb-logo';
+  const BRIDGE_TMDB_RESPONSE_TYPE = 'trakt-titles:tmdb-logo-response';
   const BRIDGE_READY_TYPE = 'trakt-titles:bridge-ready';
   const BRIDGE_READY_REQUEST_TYPE = 'trakt-titles:bridge-ready-request';
   let bridgeReady = false;
@@ -116,12 +138,19 @@
     zh: 'cn',
   };
 
-  // `${localeKey}|${type}:${slug}` -> 本地化剧名 / null
+  // `${localeKey}|${type}:${slug}` -> { title, overview } | null
   const mediaRowTitleCache = new Map();
   const mediaRowResolving = new Set();
   // `${localeKey}|show:${slug}:${season}:${number}` -> 本地化单集名 / null
   const tvTimeEpisodeTitleCache = new Map();
   const tvTimeEpisodeResolving = new Set();
+  const tvTimeRetryCounts = new Map();
+  const tvTimeHighQueue = [];
+  const tvTimeLowQueue = [];
+  const tvTimeQueuedJobs = new Map(); // jobKey -> { job, priority }
+  let tvTimeActiveRequests = 0;
+  let tvTimeSaveTimer = null;
+  let tvTimeScrollTimer = null;
 
   // postMessage 在部分测试环境（jsdom）里没有 event.source；只在字段存在时校验，
   // 真实浏览器仍会拒绝来自其他窗口或源的消息。
@@ -194,7 +223,6 @@
   function matchApiKeyInSource(source) {
     const patterns = [
       /trakt-api-key["'`]?\s*[,:]\s*["'`]([A-Za-z0-9_-]{20,})["'`]/,
-      /["'`]trakt-api-key["'`]\s*:\s*["'`]([A-Za-z0-9_-]{20,})["'`]/,
       /TRAKT_CLIENT_ID["'`]?\s*[:=]\s*["'`]([A-Za-z0-9_-]{20,})["'`]/,
     ];
     for (const pattern of patterns) {
@@ -246,7 +274,6 @@
   }
 
   let scrapedApiKeyPromise = null;
-  let scrapedApiKeyTried = false;
 
   async function scrapeApiKey() {
     if (scrapedApiKey) return scrapedApiKey;
@@ -284,10 +311,6 @@
       }
       return found;
     })()
-      .then((key) => {
-        scrapedApiKeyTried = true;
-        return key;
-      })
       .finally(() => {
         scrapedApiKeyPromise = null;
       });
@@ -349,6 +372,62 @@
         if (value === null) cache.delete(key);
       });
     });
+    tvTimeRetryCounts.clear();
+  }
+
+  function normalizeTvTimeMediaEntry(value) {
+    if (!value) return null;
+    if (typeof value === 'string') {
+      const title = value.trim();
+      return title ? { title, overview: '' } : null;
+    }
+    if (typeof value === 'object') {
+      const title = value.title ? String(value.title).trim() : '';
+      const overview = value.overview ? String(value.overview).trim() : '';
+      return (title || overview) ? { title, overview } : null;
+    }
+    return null;
+  }
+
+  function loadTvTimeCache() {
+    if (!isTvTimeApp()) return;
+    try {
+      const raw = sessionStorage.getItem(TVTIME_CACHE_STORAGE_KEY);
+      if (!raw) return;
+      const data = JSON.parse(raw);
+      if (data && data.media && typeof data.media === 'object') {
+        for (const [key, value] of Object.entries(data.media)) {
+          mediaRowTitleCache.set(key, normalizeTvTimeMediaEntry(value));
+        }
+      }
+      if (data && data.episode && typeof data.episode === 'object') {
+        for (const [key, value] of Object.entries(data.episode)) {
+          tvTimeEpisodeTitleCache.set(key, typeof value === 'string' && value.trim() ? value.trim() : null);
+        }
+      }
+    } catch (e) { }
+  }
+
+  function scheduleTvTimeCacheSave() {
+    if (!isTvTimeApp() || tvTimeSaveTimer !== null) return;
+    tvTimeSaveTimer = setTimeout(() => {
+      tvTimeSaveTimer = null;
+      try {
+        const dump = (map) => {
+          const out = {};
+          const entries = Array.from(map.entries());
+          const sliced = entries.length > TVTIME_CACHE_LIMIT
+            ? entries.slice(entries.length - TVTIME_CACHE_LIMIT)
+            : entries;
+          for (const [key, value] of sliced) out[key] = value;
+          return out;
+        };
+        sessionStorage.setItem(TVTIME_CACHE_STORAGE_KEY, JSON.stringify({
+          media: dump(mediaRowTitleCache),
+          episode: dump(tvTimeEpisodeTitleCache),
+        }));
+      } catch (e) { }
+    }, 250);
   }
 
   function isTvTimeApp() {
@@ -395,10 +474,10 @@
 
   // 同一语言下优先精确地区，再退回无地区条目。简体与繁体是不同的书写系统，
   // 因此 zh-CN 不会拿 tw/hk 补位，反之亦然。
-  function pickLocalizedTitle(list, locale) {
+  function pickLocalizedField(list, locale, field) {
     if (!locale) return null;
     const entries = (Array.isArray(list) ? list : []).filter((entry) => {
-      if (!entry || !entry.title) return false;
+      if (!entry || !entry[field] || !String(entry[field]).trim()) return false;
       const language = String(entry.language || locale.language).toLowerCase();
       return language === locale.language;
     });
@@ -406,18 +485,28 @@
     const exact = locale.country
       ? entries.find((entry) => translationCountry(entry) === locale.country)
       : null;
-    if (exact) return String(exact.title).trim() || null;
+    if (exact) return String(exact[field]).trim() || null;
 
     const generic = entries.find((entry) => !translationCountry(entry));
-    if (generic) return String(generic.title).trim() || null;
+    if (generic) return String(generic[field]).trim() || null;
 
     if (locale.language === 'zh') {
       const traditionalFallbacks = locale.country === 'hk' ? ['tw'] : locale.country === 'tw' ? ['hk'] : [];
       const fallback = entries.find((entry) => traditionalFallbacks.includes(translationCountry(entry)));
-      return fallback ? String(fallback.title).trim() || null : null;
+      return fallback ? String(fallback[field]).trim() || null : null;
     }
 
-    return entries.length > 0 ? String(entries[0].title).trim() || null : null;
+    return entries.length > 0 ? String(entries[0][field]).trim() || null : null;
+  }
+
+  function pickLocalizedTitle(list, locale) {
+    return pickLocalizedField(list, locale, 'title');
+  }
+
+  function pickLocalizedTranslation(list, locale) {
+    const title = pickLocalizedField(list, locale, 'title') || '';
+    const overview = pickLocalizedField(list, locale, 'overview') || '';
+    return (title || overview) ? { title, overview } : null;
   }
 
   // content script 跑在页面环境（world: MAIN），直接请求 api.trakt.tv 会被 CORS 挡掉，
@@ -426,22 +515,16 @@
   // 没有可用后台时（例如油猴脚本）退化成直接 fetch，至少 app.trakt.tv 同源场景还能用。
   // undefined = 没有可用桥接，可由调用方尝试页面 fetch；
   // null = 桥接存在但请求失败；对象 = 后台成功返回。
-  async function requestTranslationsRaw(path, locale, apiKey, token) {
+  async function requestPageBridge(requestType, responseType, payload) {
     return new Promise((resolve) => {
       try {
         // 油猴脚本由 build-userscript.js 注入 __gmBridge，扩展则有 chrome.runtime
         if (typeof window.__gmBridge === 'function') {
-          window.__gmBridge(
-            {
-              type: 'trakt-titles:fetch-translations',
-              path,
-              apiKey,
-              token,
-              language: locale.language,
-              country: locale.country,
-            },
+          const accepted = window.__gmBridge(
+            { type: requestType.replace('request-', 'fetch-'), ...payload },
             (response) => resolve(response || null)
           );
+          if (accepted === false) resolve(undefined);
           return;
         }
 
@@ -461,19 +544,15 @@
           const onMessage = (event) => {
             if (!isPageMessage(event)) return;
             const message = event.data;
-            if (!message || message.type !== BRIDGE_RESPONSE_TYPE || message.requestId !== requestId) return;
+            if (!message || message.type !== responseType || message.requestId !== requestId) return;
             finish(message.response);
           };
           const timer = setTimeout(() => finish(null), 12000);
           window.addEventListener('message', onMessage);
           window.postMessage({
-            type: BRIDGE_REQUEST_TYPE,
+            type: requestType,
             requestId,
-            path,
-            apiKey,
-            token,
-            language: locale.language,
-            country: locale.country,
+            ...payload,
           }, window.location.origin);
         };
 
@@ -504,13 +583,38 @@
     });
   }
 
+  function requestTranslationsRaw(path, locale, apiKey, token) {
+    return requestPageBridge(BRIDGE_REQUEST_TYPE, BRIDGE_RESPONSE_TYPE, {
+      path,
+      apiKey,
+      token,
+      language: locale.language,
+      country: locale.country,
+    });
+  }
+
+  function requestTmdbLogoRaw(mediaType, slug, traktApiKey, locale = OG_LOCALE) {
+    return requestPageBridge(BRIDGE_TMDB_REQUEST_TYPE, BRIDGE_TMDB_RESPONSE_TYPE, {
+      mediaType,
+      slug,
+      traktApiKey,
+      language: locale && locale.language ? locale.language : OG_LOCALE.language,
+      country: locale && locale.country ? locale.country : '',
+    });
+  }
+
   // 翻译请求统一入口：带 key + 已登录用户的 token；
   // token 过期（401）时退回匿名，429 按 Retry-After 退避后重试一次。
+  // 返回值：
+  //   undefined = 没有可用桥接，由调用方尝试页面 fetch
+  //   { ok: true, translations } = 请求成功（权威结果，可缓存）
+  //   { ok: false, status, retryable } = 请求失败（429/超时/网络/5xx 时 retryable=true，不缓存 null）
   async function requestTranslations(path, locale) {
     const apiKey = await waitForApiKey();
-    if (!apiKey) return null;
+    if (!apiKey) return { ok: false, status: 0, retryable: true };
 
     const token = activeAuthToken();
+    let lastStatus = 0;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       await waitForApiCooldown();
       let response = await requestTranslationsRaw(path, locale, apiKey, token);
@@ -522,13 +626,15 @@
         if (response === undefined) return undefined;
       }
       if (response && response.ok) return response;
+      lastStatus = (response && response.status) || 0;
       if (response && response.status === 429) {
         noteApiRateLimit(response.retryAfter);
         continue;
       }
-      return null;
+      const retryable = !lastStatus || lastStatus >= 500;
+      return { ok: false, status: lastStatus, retryable };
     }
-    return null;
+    return { ok: false, status: lastStatus || 429, retryable: true };
   }
 
   window.addEventListener('message', (event) => {
@@ -547,21 +653,29 @@
   });
   window.postMessage({ type: BRIDGE_READY_REQUEST_TYPE }, window.location.origin);
 
-  async function fetchTvTimeTranslations(path, locale) {
+  async function fetchTvTimeTranslationResult(path, locale) {
     const fromBackground = await requestTranslations(path, locale);
-    // 后台成功响应即使没有匹配译名也会带 translations 数组；
-    // null 表示桥接已存在但请求失败，不能再发一个必然被 CORS 拦截的页面请求。
-    if (fromBackground !== null) {
-      if (fromBackground === undefined) return fetchTvTimeTranslationsInPage(path, locale);
-      return pickLocalizedTitle(fromBackground.translations, locale);
+    // 桥接不存在（如部分无桥环境）才回退页面 fetch；
+    // 桥接存在但请求失败时不能再发必然被 CORS 拦截的页面请求。
+    if (fromBackground === undefined) {
+      return fetchTranslationResultInPage(path);
     }
-
-    return null;
+    if (fromBackground && fromBackground.ok) {
+      return {
+        ok: true,
+        translations: Array.isArray(fromBackground.translations) ? fromBackground.translations : [],
+      };
+    }
+    return {
+      ok: false,
+      status: (fromBackground && fromBackground.status) || 0,
+      retryable: !!(fromBackground && fromBackground.retryable),
+    };
   }
 
-  // 页面内直接请求 api.trakt.tv（没有扩展后台时的兜底）：
-  // 同样带上已登录用户的 token，429 按 Retry-After 退避，token 过期（401）时退回匿名。
-  async function pageFetchTranslations(path, apiKey, token) {
+  // 页面内直接请求 api.trakt.tv（没有扩展后台或 app.trakt.tv 兜底）：
+  // 带上已登录用户的 token，401 时由调用方或辅助函数退回匿名。
+  function traktApiFetch(path, apiKey, token) {
     const headers = {
       'trakt-api-key': apiKey,
       'trakt-api-version': API_VERSION,
@@ -571,76 +685,197 @@
     return (window.fetch || fetch)(`${TVTIME_API_ORIGIN}${path}`, { headers });
   }
 
-  async function fetchTranslationListInPage(path) {
-    const apiKey = await waitForApiKey();
-    if (!apiKey) return null;
+  async function traktApiFetchWithAuthFallback(path, apiKey) {
     const token = activeAuthToken();
+    await waitForApiCooldown();
+    let res = await traktApiFetch(path, apiKey, token);
+    if (res.status === 401 && token) {
+      res = await traktApiFetch(path, apiKey, '');
+    }
+    return res;
+  }
+
+  function responseRetryAfter(res) {
+    return res && res.headers && typeof res.headers.get === 'function'
+      ? res.headers.get('retry-after')
+      : '';
+  }
+
+  async function fetchTranslationResultInPage(path) {
+    const apiKey = await waitForApiKey();
+    if (!apiKey) return { ok: false, status: 0, retryable: true };
+    let lastStatus = 0;
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      await waitForApiCooldown();
       try {
-        let res = await pageFetchTranslations(path, apiKey, token);
-        if (res.status === 401 && token) {
-          res = await pageFetchTranslations(path, apiKey, '');
-        }
+        const res = await traktApiFetchWithAuthFallback(path, apiKey);
+        lastStatus = res.status || 0;
         if (res.status === 429) {
-          const retryAfter = res.headers && typeof res.headers.get === 'function'
-            ? res.headers.get('retry-after')
-            : '';
-          noteApiRateLimit(retryAfter);
+          noteApiRateLimit(responseRetryAfter(res));
           continue;
         }
-        if (!res.ok) return null;
+        if (!res.ok) {
+          return { ok: false, status: lastStatus, retryable: lastStatus >= 500 };
+        }
         const list = await res.json();
-        return Array.isArray(list) ? list : [];
+        return { ok: true, translations: Array.isArray(list) ? list : [] };
       } catch (e) {
-        return null;
+        return { ok: false, status: 0, retryable: true };
       }
     }
-    return null;
+    return { ok: false, status: lastStatus || 429, retryable: true };
   }
 
-  async function fetchTvTimeTranslationsInPage(path, locale) {
-    const list = await fetchTranslationListInPage(path);
-    return list ? pickLocalizedTitle(list, locale) : null;
+  async function fetchTranslationListInPage(path) {
+    const result = await fetchTranslationResultInPage(path);
+    return result.ok ? result.translations : null;
   }
 
-  async function fetchMediaRowTitle(type, slug, locale) {
+  function tvTimeElementVisibility(element) {
+    if (!element || typeof element.getBoundingClientRect !== 'function') {
+      return { measured: false, near: true, visible: true };
+    }
+    const rect = element.getBoundingClientRect();
+    // JSDOM 等无布局环境宽高全为 0，视为可见以免阻塞测试或首屏。
+    if (rect.width === 0 && rect.height === 0) {
+      return { measured: false, near: true, visible: true };
+    }
+    const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+    const visible = rect.bottom >= -120 && rect.top <= vh + 240;
+    const near = rect.bottom >= -vh * 1.2 && rect.top <= vh * 2.2;
+    return { measured: true, near, visible };
+  }
+
+  function enqueueTvTimeJob(jobKey, run, priority) {
+    const existing = tvTimeQueuedJobs.get(jobKey);
+    if (existing) {
+      // 滚动后原本在低优先级队列里的条目进入视口，立刻提升到高优先级队列。
+      if (priority && !existing.priority) {
+        existing.priority = true;
+        const idx = tvTimeLowQueue.indexOf(existing.job);
+        if (idx >= 0) {
+          tvTimeLowQueue.splice(idx, 1);
+          tvTimeHighQueue.push(existing.job);
+        }
+      }
+      return;
+    }
+    const job = { jobKey, run };
+    tvTimeQueuedJobs.set(jobKey, { job, priority: !!priority });
+    if (priority) tvTimeHighQueue.push(job);
+    else tvTimeLowQueue.push(job);
+    drainTvTimeQueue();
+  }
+
+  function drainTvTimeQueue() {
+    while (
+      tvTimeActiveRequests < TVTIME_MAX_CONCURRENT_REQUESTS
+      && (tvTimeHighQueue.length > 0 || tvTimeLowQueue.length > 0)
+    ) {
+      const job = tvTimeHighQueue.length > 0 ? tvTimeHighQueue.shift() : tvTimeLowQueue.shift();
+      tvTimeQueuedJobs.delete(job.jobKey);
+      tvTimeActiveRequests += 1;
+      Promise.resolve()
+        .then(() => job.run())
+        .catch(() => { })
+        .finally(() => {
+          tvTimeActiveRequests -= 1;
+          drainTvTimeQueue();
+        });
+    }
+  }
+
+  function scheduleTvTimeTransientRetry(cacheKey) {
+    const retries = (tvTimeRetryCounts.get(cacheKey) || 0) + 1;
+    tvTimeRetryCounts.set(cacheKey, retries);
+    if (retries > TVTIME_MAX_RETRIES) return false;
+    const delay = Math.max(apiCooldownUntil - Date.now(), retries * 1500);
+    setTimeout(() => schedule(), Math.min(delay + 100, 65000));
+    return true;
+  }
+
+  function enqueueTvTimeTranslation({
+    cache,
+    resolving,
+    cacheKey,
+    jobKey,
+    path,
+    locale,
+    pick,
+    priority,
+  }) {
+    if (cache.has(cacheKey) || resolving.has(cacheKey)) return;
+    if ((tvTimeRetryCounts.get(cacheKey) || 0) > TVTIME_MAX_RETRIES) return;
+
+    enqueueTvTimeJob(jobKey, async () => {
+      if (cache.has(cacheKey) || resolving.has(cacheKey)) return;
+      resolving.add(cacheKey);
+      try {
+        const result = await fetchTvTimeTranslationResult(path, locale);
+        if (result.ok) {
+          cache.set(cacheKey, pick(result.translations, locale));
+          tvTimeRetryCounts.delete(cacheKey);
+          scheduleTvTimeCacheSave();
+        } else if (!result.retryable) {
+          cache.set(cacheKey, null);
+          tvTimeRetryCounts.delete(cacheKey);
+          scheduleTvTimeCacheSave();
+        } else {
+          // 429 / 网络 / 超时：绝不缓存 null，冷却后再试。
+          scheduleTvTimeTransientRetry(cacheKey);
+        }
+      } catch (e) {
+        scheduleTvTimeTransientRetry(cacheKey);
+      } finally {
+        resolving.delete(cacheKey);
+        schedule();
+      }
+    }, priority);
+  }
+
+  function fetchMediaRowTitle(type, slug, locale, priority = false) {
     const cacheKey = `${locale.key}|${type}:${slug}`;
-    if (mediaRowTitleCache.has(cacheKey) || mediaRowResolving.has(cacheKey)) return;
-    mediaRowResolving.add(cacheKey);
-
-    try {
-      const title = await fetchTvTimeTranslations(
-        `/${type}s/${encodeURIComponent(slug)}/translations/${locale.language}`,
-        locale
-      );
-      mediaRowTitleCache.set(cacheKey, title);
-    } catch (e) {
-      mediaRowTitleCache.set(cacheKey, null);
-    } finally {
-      mediaRowResolving.delete(cacheKey);
-      schedule();
-    }
+    enqueueTvTimeTranslation({
+      cache: mediaRowTitleCache,
+      resolving: mediaRowResolving,
+      cacheKey,
+      jobKey: `media:${cacheKey}`,
+      path: `/${type}s/${encodeURIComponent(slug)}/translations/${locale.language}`,
+      locale,
+      pick: pickLocalizedTranslation,
+      priority,
+    });
   }
 
-  async function fetchMediaRowEpisodeTitle(slug, season, number, locale) {
+  function fetchMediaRowEpisodeTitle(slug, season, number, locale, priority = false) {
     const cacheKey = `${locale.key}|show:${slug}:${season}:${number}`;
-    if (tvTimeEpisodeTitleCache.has(cacheKey) || tvTimeEpisodeResolving.has(cacheKey)) return;
-    tvTimeEpisodeResolving.add(cacheKey);
+    enqueueTvTimeTranslation({
+      cache: tvTimeEpisodeTitleCache,
+      resolving: tvTimeEpisodeResolving,
+      cacheKey,
+      jobKey: `ep:${cacheKey}`,
+      path: `/shows/${encodeURIComponent(slug)}/seasons/${season}/episodes/${number}/translations/${locale.language}`,
+      locale,
+      pick: pickLocalizedTitle,
+      priority,
+    });
+  }
 
-    try {
-      const title = await fetchTvTimeTranslations(
-        `/shows/${encodeURIComponent(slug)}/seasons/${season}/episodes/${number}/translations/${locale.language}`,
-        locale
-      );
-      tvTimeEpisodeTitleCache.set(cacheKey, title);
-    } catch (e) {
-      tvTimeEpisodeTitleCache.set(cacheKey, null);
-    } finally {
-      tvTimeEpisodeResolving.delete(cacheKey);
-      schedule();
+  function tvTimeMediaKey(entry) {
+    return `${entry.type}:${entry.slug}`;
+  }
+
+  function syncTvTimeNodeIdentity(element, key) {
+    if (!element) return;
+    if (element.dataset.traktTitlesKey && element.dataset.traktTitlesKey !== key) {
+      delete element.dataset.traktTitlesOriginal;
+      delete element.dataset.traktTitlesRendered;
+      if (element.dataset.traktTitlesTooltip === '1') {
+        element.removeAttribute('title');
+        delete element.dataset.traktTitlesTooltip;
+      }
     }
+    element.dataset.traktTitlesKey = key;
   }
 
   function tvTimeOriginalTitle(titleElement, fallback) {
@@ -662,11 +897,21 @@
     if (line) line.remove();
   }
 
+  function removeDiscoverSpotlightOverviewLocalization(body) {
+    if (!body) return;
+    const localizedOverview = body.querySelector(`.${SPOTLIGHT_LOCALIZED_OVERVIEW_CLASS}`);
+    if (localizedOverview) localizedOverview.remove();
+    body.querySelectorAll(`.${SPOTLIGHT_ORIGINAL_OVERVIEW_CLASS}`).forEach((el) => {
+      el.classList.remove(SPOTLIGHT_ORIGINAL_OVERVIEW_CLASS);
+    });
+  }
+
   function removeDiscoverSpotlightLocalization(titleElement) {
     const body = titleElement && titleElement.parentElement;
     if (!body) return;
     const localizedNode = body.querySelector(`.${SPOTLIGHT_LOCALIZED_CLASS}`);
     if (localizedNode) localizedNode.remove();
+    removeDiscoverSpotlightOverviewLocalization(body);
     // 兼容旧版本直接改写 Svelte 文本时留下的状态，升级后首轮扫描会清掉。
     body.querySelectorAll('.trakt-helper-original-title').forEach((element) => element.remove());
     titleElement.classList.remove(DISCOVER_ORIGINAL_TITLE_CLASS);
@@ -683,6 +928,7 @@
   // 接口回落的标题如果就是原名，保持单行，不制造重复的副标题。
   function applyLocalizedTitle(titleElement, localizedTitle, options = {}) {
     if (!titleElement || !localizedTitle) return;
+    if (options.identityKey) syncTvTimeNodeIdentity(titleElement, options.identityKey);
     const original = tvTimeOriginalTitle(titleElement, options.original);
     if (!original) return;
     if (!titleElement.dataset.traktTitlesOriginal) {
@@ -714,8 +960,39 @@
     if (originalLine.textContent !== original) originalLine.textContent = original;
   }
 
-  function applyLocalizedEpisodeTitle(subtitleLink, localizedTitle) {
+  // 紧凑位（侧边栏「即将播出」、个人资料「最近观看 / 动态 / 进度」、单集行）：
+  // 原位替换文本、原名进 tooltip，避免撑高或挤压右侧时间/评分/进度条。
+  function applyCompactLocalizedTitle(element, localizedTitle, identityKey, fallbackOriginal) {
+    if (!element) return;
+    if (identityKey) syncTvTimeNodeIdentity(element, identityKey);
+    const original = tvTimeOriginalTitle(element, fallbackOriginal);
+    if (!original) return;
+    if (!element.dataset.traktTitlesOriginal) {
+      element.dataset.traktTitlesOriginal = original;
+    }
+
+    if (!localizedTitle || sameTitle(localizedTitle, original)) {
+      if (element.textContent.trim() !== original) element.textContent = original;
+      if (element.dataset.traktTitlesTooltip === '1') {
+        element.removeAttribute('title');
+        delete element.dataset.traktTitlesTooltip;
+      }
+      return;
+    }
+
+    if (element.textContent.trim() !== localizedTitle) {
+      element.textContent = localizedTitle;
+    }
+    const tooltip = `${localizedTitle} (${original})`;
+    if (element.getAttribute('title') !== tooltip) {
+      element.setAttribute('title', tooltip);
+      element.dataset.traktTitlesTooltip = '1';
+    }
+  }
+
+  function applyLocalizedEpisodeTitle(subtitleLink, localizedTitle, identityKey) {
     if (!subtitleLink || !localizedTitle) return;
+    if (identityKey) syncTvTimeNodeIdentity(subtitleLink, identityKey);
     const original = tvTimeOriginalTitle(subtitleLink);
     if (!original) return;
     if (!subtitleLink.dataset.traktTitlesOriginal) subtitleLink.dataset.traktTitlesOriginal = original;
@@ -727,21 +1004,88 @@
     if (subtitleLink.textContent.trim() !== localizedTitle) subtitleLink.textContent = localizedTitle;
   }
 
-  function applyCachedTvTimeTitle(titleElement, entry, locale, options) {
+  // 带前缀的单集信息行：
+  //   - recent-detail:        "第 1 季 • 第 5 集 - One for the Money · 4天"
+  //   - profile-list-subtitle: "第 1 季 • 第 7 集 - Deepest Wound"
+  // 只替换 " - " 之后的单集标题，保留前面的季集号和末尾的 " · 相对时间"。
+  function applyLocalizedPrefixedEpisodeLine(element, localizedEpisode, identityKey, options = {}) {
+    if (!element) return;
+    if (identityKey) syncTvTimeNodeIdentity(element, identityKey);
+    const current = element.textContent.trim();
+    if (!element.dataset.traktTitlesOriginal) {
+      element.dataset.traktTitlesOriginal = current;
+    } else if (element.dataset.traktTitlesRendered && current !== element.dataset.traktTitlesRendered && current !== element.dataset.traktTitlesOriginal) {
+      // Svelte 更新了相对时间或节点内容，刷新原始文本基准。
+      element.dataset.traktTitlesOriginal = current;
+    }
+    const original = element.dataset.traktTitlesOriginal;
+    if (!original) return;
+
+    const pattern = options.hasTrailingMeta
+      ? /^(.+?\s-\s)(.+?)(\s·\s.+)?$/
+      : /^(.+?\s-\s)(.+)$/;
+    const match = original.match(pattern);
+    if (!match) return;
+
+    const prefix = match[1];
+    const origEpisode = match[2];
+    const suffix = match[3] || '';
+    if (!localizedEpisode || sameTitle(localizedEpisode, origEpisode)) {
+      if (element.textContent.trim() !== original) element.textContent = original;
+      element.dataset.traktTitlesRendered = original;
+      return;
+    }
+    const next = `${prefix}${localizedEpisode}${suffix}`;
+    if (element.textContent.trim() !== next) element.textContent = next;
+    element.dataset.traktTitlesRendered = next;
+  }
+
+  function applyCachedTvTimeTitle(titleElement, entry, locale, options = {}) {
     const titleKey = `${locale.key}|${entry.type}:${entry.slug}`;
+    const identityKey = tvTimeMediaKey(entry);
     if (mediaRowTitleCache.has(titleKey)) {
-      const localizedTitle = mediaRowTitleCache.get(titleKey);
+      const cached = normalizeTvTimeMediaEntry(mediaRowTitleCache.get(titleKey));
+      const localizedTitle = cached && cached.title;
       if (localizedTitle) {
-        applyLocalizedTitle(titleElement, localizedTitle, options);
+        applyLocalizedTitle(titleElement, localizedTitle, { ...options, identityKey });
       } else {
+        syncTvTimeNodeIdentity(titleElement, identityKey);
         restoreOriginalTitle(
           titleElement,
-          tvTimeOriginalTitle(titleElement, options && options.original)
+          tvTimeOriginalTitle(titleElement, options.original)
         );
       }
-    } else {
-      fetchMediaRowTitle(entry.type, entry.slug, locale);
+      return cached;
     }
+    if (!options.deferFetch) {
+      fetchMediaRowTitle(entry.type, entry.slug, locale, !!options.priority);
+    }
+    return undefined;
+  }
+
+  function applyCachedTvTimeCompactTitle(titleElement, entry, locale, options = {}) {
+    const titleKey = `${locale.key}|${entry.type}:${entry.slug}`;
+    const identityKey = tvTimeMediaKey(entry);
+    if (mediaRowTitleCache.has(titleKey)) {
+      const cached = normalizeTvTimeMediaEntry(mediaRowTitleCache.get(titleKey));
+      applyCompactLocalizedTitle(titleElement, cached && cached.title, identityKey, options.original);
+      return cached;
+    }
+    if (!options.deferFetch) {
+      fetchMediaRowTitle(entry.type, entry.slug, locale, !!options.priority);
+    }
+    return undefined;
+  }
+
+  function ensureTvTimeEpisodeTitle(slug, season, number, locale, options = {}) {
+    const episodeKey = `${locale.key}|show:${slug}:${season}:${number}`;
+    if (tvTimeEpisodeTitleCache.has(episodeKey)) {
+      return { hit: true, title: tvTimeEpisodeTitleCache.get(episodeKey) };
+    }
+    if (!options.deferFetch) {
+      fetchMediaRowEpisodeTitle(slug, season, number, locale, !!options.priority);
+    }
+    return { hit: false, title: null };
   }
 
   function scanMediaRow(row, locale) {
@@ -751,32 +1095,66 @@
     const entry = tvTimeEntryOf(titleLink);
     if (!entry) return;
 
-    applyCachedTvTimeTitle(titleLink, entry, locale, { lineClass: 'media-row-original' });
+    const vis = tvTimeElementVisibility(row);
+    // Watchlist 页把上百条观看历史放在视口上方；离屏较远的历史卡片先不发网络请求，
+    // 命中缓存的依然照常渲染，滚到附近时再按需补齐。
+    const deferFetch = vis.measured && !vis.near && row.getAttribute('data-variant') === 'history';
 
-    // 单集名（卡片上「S02 E02」下面那一行）。
+    const cachedMedia = applyCachedTvTimeTitle(titleLink, entry, locale, {
+      lineClass: 'media-row-original',
+      priority: vis.visible,
+      deferFetch,
+    });
+
+    // 单集名（剧集卡片上「S02 E02」下面那一行）。
     // 季集号要从 subtitle 链接自己的 href 里取——标题链接的 href 只到剧集层级
     // （/shows/:slug），拿它解析永远得不到 season/number。
     const subtitleLink = row.querySelector('a.media-row-subtitle');
     const episodeEntry = subtitleLink ? tvTimeEntryOf(subtitleLink) : null;
     if (subtitleLink && episodeEntry && episodeEntry.season != null && episodeEntry.number != null) {
-      const episodeKey = `${locale.key}|show:${entry.slug}:${episodeEntry.season}:${episodeEntry.number}`;
-      if (tvTimeEpisodeTitleCache.has(episodeKey)) {
-        const localizedEpisode = tvTimeEpisodeTitleCache.get(episodeKey);
-        if (localizedEpisode) {
-          applyLocalizedEpisodeTitle(subtitleLink, localizedEpisode);
+      const epId = `ep:${entry.slug}:${episodeEntry.season}:${episodeEntry.number}`;
+      const epResult = ensureTvTimeEpisodeTitle(
+        entry.slug,
+        episodeEntry.season,
+        episodeEntry.number,
+        locale,
+        { priority: vis.visible, deferFetch }
+      );
+      if (epResult.hit) {
+        if (epResult.title) {
+          applyLocalizedEpisodeTitle(subtitleLink, epResult.title, epId);
         } else {
+          syncTvTimeNodeIdentity(subtitleLink, epId);
           const originalEpisode = tvTimeOriginalTitle(subtitleLink);
           if (subtitleLink.textContent.trim() !== originalEpisode) {
             subtitleLink.textContent = originalEpisode;
           }
         }
-      } else {
-        fetchMediaRowEpisodeTitle(entry.slug, episodeEntry.season, episodeEntry.number, locale);
+      }
+      return;
+    }
+
+    // 电影待看清单卡片里的简介段落（<p class="media-row-subtitle">），复用同一份媒体翻译缓存，零额外请求。
+    const overviewEl = row.querySelector('p.media-row-subtitle');
+    if (overviewEl && entry.type === 'movie' && cachedMedia !== undefined) {
+      const ovKey = `ov:${entry.type}:${entry.slug}`;
+      syncTvTimeNodeIdentity(overviewEl, ovKey);
+      const original = tvTimeOriginalTitle(overviewEl);
+      if (original && !overviewEl.dataset.traktTitlesOriginal) {
+        overviewEl.dataset.traktTitlesOriginal = original;
+      }
+      const localizedOverview = cachedMedia && cachedMedia.overview;
+      if (localizedOverview && !sameTitle(localizedOverview, original)) {
+        if (overviewEl.textContent.trim() !== localizedOverview) {
+          overviewEl.textContent = localizedOverview;
+        }
+      } else if (original && overviewEl.textContent.trim() !== original) {
+        overviewEl.textContent = original;
       }
     }
   }
 
-  // Popular / Discover / 详情页「更多类似」都复用 .poster-card。
+  // Popular / Discover / 搜索 / 个人资料待看清单 / 详情页「更多类似」都复用 .poster-card。
   // 海报链接的 aria-label 是新站渲染时保留的英文原名，正好作为第二行。
   function scanPosterCard(card, locale) {
     const titleElement = card.querySelector('.poster-title');
@@ -786,47 +1164,86 @@
     const entry = mediaLink ? tvTimeEntryOf(mediaLink) : null;
     if (!entry) return;
 
+    const vis = tvTimeElementVisibility(card);
     applyCachedTvTimeTitle(titleElement, entry, locale, {
       original: mediaLink.getAttribute('aria-label') || '',
       lineClass: 'poster-card-original',
+      priority: vis.visible,
     });
   }
 
   // Discover 顶部焦点位会被 Svelte 复用：切换作品时同一个 <a> 只更新 href 和文本。
   // 因此不能改写这个链接的文本（会把 Svelte 下一次渲染覆盖掉，留下上一部作品的标题），
-  // 而是在它前面插入独立译名节点，原链接只作为英文副标题显示。
-  function applyDiscoverSpotlightTitle(titleElement, localizedTitle) {
+  // 而是在它前面插入独立译名节点，原链接只作为英文副标题显示；简介同样用独立节点，避免和 Svelte 冲突。
+  function applyDiscoverSpotlightTitle(titleElement, cachedMedia) {
     const body = titleElement.parentElement;
     if (!body) return;
 
+    const localizedTitle = cachedMedia && cachedMedia.title;
     let localizedNode = body.querySelector(`.${SPOTLIGHT_LOCALIZED_CLASS}`);
     if (!localizedTitle || sameTitle(localizedTitle, titleElement.textContent)) {
-      removeDiscoverSpotlightLocalization(titleElement);
+      if (localizedNode) localizedNode.remove();
+      body.querySelectorAll('.trakt-helper-original-title').forEach((element) => element.remove());
+      titleElement.classList.remove(DISCOVER_ORIGINAL_TITLE_CLASS);
+      delete titleElement.dataset.traktTitlesOriginal;
+    } else {
+      if (!localizedNode) {
+        localizedNode = document.createElement('span');
+        localizedNode.className = [
+          'discover-spotlight-title',
+          SPOTLIGHT_LOCALIZED_CLASS,
+        ].join(' ');
+      }
+      if (localizedNode.textContent !== localizedTitle) localizedNode.textContent = localizedTitle;
+      titleElement.classList.add(DISCOVER_ORIGINAL_TITLE_CLASS);
+      if (localizedNode.nextElementSibling !== titleElement) {
+        titleElement.insertAdjacentElement('beforebegin', localizedNode);
+      }
+    }
+
+    const overviewEl = body.querySelector(
+      `p.discover-spotlight-overview:not(.${SPOTLIGHT_LOCALIZED_OVERVIEW_CLASS})`
+    );
+    const localizedOverview = cachedMedia && cachedMedia.overview;
+    if (!overviewEl || !localizedOverview || sameTitle(localizedOverview, overviewEl.textContent)) {
+      removeDiscoverSpotlightOverviewLocalization(body);
       return;
     }
 
-    if (!localizedNode) {
-      localizedNode = document.createElement('span');
-      localizedNode.className = [
-        'discover-spotlight-title',
-        SPOTLIGHT_LOCALIZED_CLASS,
+    let localizedOverviewNode = body.querySelector(`.${SPOTLIGHT_LOCALIZED_OVERVIEW_CLASS}`);
+    if (!localizedOverviewNode) {
+      localizedOverviewNode = document.createElement('p');
+      localizedOverviewNode.className = [
+        'discover-spotlight-overview',
+        SPOTLIGHT_LOCALIZED_OVERVIEW_CLASS,
       ].join(' ');
     }
-    if (localizedNode.textContent !== localizedTitle) localizedNode.textContent = localizedTitle;
-    titleElement.classList.add(DISCOVER_ORIGINAL_TITLE_CLASS);
-    if (localizedNode.nextElementSibling !== titleElement) {
-      titleElement.insertAdjacentElement('beforebegin', localizedNode);
+    if (localizedOverviewNode.textContent !== localizedOverview) {
+      localizedOverviewNode.textContent = localizedOverview;
+    }
+    overviewEl.classList.add(SPOTLIGHT_ORIGINAL_OVERVIEW_CLASS);
+    if (localizedOverviewNode.nextElementSibling !== overviewEl) {
+      overviewEl.insertAdjacentElement('beforebegin', localizedOverviewNode);
     }
   }
 
   function applyCachedDiscoverSpotlightTitle(titleElement, entry, locale) {
     const titleKey = `${locale.key}|${entry.type}:${entry.slug}`;
+    const prevKey = titleElement.dataset.traktTitlesSpotlightKey;
+    if (prevKey && prevKey !== titleKey) {
+      removeDiscoverSpotlightLocalization(titleElement);
+    }
+    titleElement.dataset.traktTitlesSpotlightKey = titleKey;
+
     if (mediaRowTitleCache.has(titleKey)) {
-      applyDiscoverSpotlightTitle(titleElement, mediaRowTitleCache.get(titleKey));
+      applyDiscoverSpotlightTitle(
+        titleElement,
+        normalizeTvTimeMediaEntry(mediaRowTitleCache.get(titleKey))
+      );
     } else {
       // 媒体身份变化后先撤掉上一部的译名，等新译名回来再插入。
       removeDiscoverSpotlightLocalization(titleElement);
-      fetchMediaRowTitle(entry.type, entry.slug, locale);
+      fetchMediaRowTitle(entry.type, entry.slug, locale, true);
     }
   }
 
@@ -840,14 +1257,92 @@
     applyCachedDiscoverSpotlightTitle(titleElement, entry, locale);
   }
 
+  // 剧集待看清单右侧栏「即将播出」（section.airing-soon）
+  function scanAiringSoonEntry(entryLink, locale) {
+    const entry = tvTimeEntryOf(entryLink);
+    if (!entry) return;
+    const titleEl = entryLink.querySelector('.airing-soon-title');
+    if (!titleEl) return;
+    const vis = tvTimeElementVisibility(entryLink);
+    applyCachedTvTimeCompactTitle(titleEl, entry, locale, { priority: vis.visible });
+  }
+
+  // 个人资料页「最近观看」（a.recent-card）
+  function scanRecentCard(cardLink, locale) {
+    const entry = tvTimeEntryOf(cardLink);
+    if (!entry) return;
+    const vis = tvTimeElementVisibility(cardLink);
+    const titleEl = cardLink.querySelector('.recent-title');
+    if (titleEl) {
+      applyCachedTvTimeCompactTitle(titleEl, entry, locale, { priority: vis.visible });
+    }
+    const detailEl = cardLink.querySelector('.recent-detail');
+    if (detailEl && entry.type === 'show' && entry.season != null && entry.number != null) {
+      const epId = `recent-ep:${entry.slug}:${entry.season}:${entry.number}`;
+      const epResult = ensureTvTimeEpisodeTitle(entry.slug, entry.season, entry.number, locale, {
+        priority: vis.visible,
+      });
+      if (epResult.hit) {
+        applyLocalizedPrefixedEpisodeLine(detailEl, epResult.title, epId, { hasTrailingMeta: true });
+      }
+    }
+  }
+
+  // 个人资料页「动态」(.activity-card) 与「进度」(.progress-card) 共用 a.profile-list-row
+  function scanProfileListRow(rowLink, locale) {
+    const entry = tvTimeEntryOf(rowLink);
+    if (!entry) return;
+    const vis = tvTimeElementVisibility(rowLink);
+    const titleEl = rowLink.querySelector('.profile-list-title');
+    if (titleEl) {
+      applyCachedTvTimeCompactTitle(titleEl, entry, locale, { priority: vis.visible });
+    }
+    const subtitleEl = rowLink.querySelector('.profile-list-subtitle');
+    if (subtitleEl && entry.type === 'show' && entry.season != null && entry.number != null) {
+      const epId = `profile-ep:${entry.slug}:${entry.season}:${entry.number}`;
+      const epResult = ensureTvTimeEpisodeTitle(entry.slug, entry.season, entry.number, locale, {
+        priority: vis.visible,
+      });
+      if (epResult.hit) {
+        applyLocalizedPrefixedEpisodeLine(subtitleEl, epResult.title, epId, { hasTrailingMeta: false });
+      }
+    }
+  }
+
+  // 剧集详情页展开季后的分集行（li.episode-row）
+  function scanEpisodeRow(row, locale) {
+    const link = row.querySelector('a.episode-link');
+    const titleEl = row.querySelector('.episode-title');
+    if (!link || !titleEl) return;
+    const entry = tvTimeEntryOf(link);
+    if (!entry || entry.type !== 'show' || entry.season == null || entry.number == null) return;
+
+    const vis = tvTimeElementVisibility(row);
+    const epId = `detail-ep:${entry.slug}:${entry.season}:${entry.number}`;
+    const epResult = ensureTvTimeEpisodeTitle(entry.slug, entry.season, entry.number, locale, {
+      priority: vis.visible,
+    });
+    if (epResult.hit) {
+      applyCompactLocalizedTitle(titleEl, epResult.title, epId);
+    }
+  }
+
   function scanTvTime() {
     const locale = getTvTimeLocale();
     if (!locale) return;
-    document.querySelectorAll(MEDIA_ROW_SELECTOR).forEach((row) => scanMediaRow(row, locale));
-    document.querySelectorAll(POSTER_CARD_SELECTOR).forEach((card) => scanPosterCard(card, locale));
     document.querySelectorAll(SPOTLIGHT_TITLE_SELECTOR).forEach(
       (title) => scanDiscoverSpotlight(title, locale)
     );
+    document.querySelectorAll(AIRING_SOON_SELECTOR).forEach(
+      (entryLink) => scanAiringSoonEntry(entryLink, locale)
+    );
+    document.querySelectorAll(MEDIA_ROW_SELECTOR).forEach((row) => scanMediaRow(row, locale));
+    document.querySelectorAll(POSTER_CARD_SELECTOR).forEach((card) => scanPosterCard(card, locale));
+    document.querySelectorAll(RECENT_CARD_SELECTOR).forEach((card) => scanRecentCard(card, locale));
+    document.querySelectorAll(PROFILE_LIST_ROW_SELECTOR).forEach(
+      (row) => scanProfileListRow(row, locale)
+    );
+    document.querySelectorAll(EPISODE_ROW_SELECTOR).forEach((row) => scanEpisodeRow(row, locale));
   }
 
   // ---------------------------------------------------------------------------
@@ -872,8 +1367,12 @@
   const OG_CACHE_STORAGE_KEY = 'trakt_og_zh_cache';
   const OG_LOCALE = { language: 'zh', country: 'cn', key: 'zh:cn' };
   const OG_TITLE_CLASS = 'trakt-helper-og-title';
+  const OG_TITLE_HIDDEN_CLASS = 'trakt-helper-og-title-hidden';
   const OG_ORIGINAL_CLASS = 'trakt-helper-og-original';
   const OG_LOGO_HIDDEN_CLASS = 'trakt-helper-og-logo-hidden';
+  const OG_TMDB_LOGO_CLASS = 'trakt-helper-og-tmdb-logo';
+  const OG_TMDB_OVERLAY_LOGO_CLASS = 'trakt-helper-og-tmdb-overlay-logo';
+  const OG_TEXT_WRAP_CLASS = 'trakt-helper-og-text-wrap';
   // 榜单页面的 /shows/<x> 是列表路由，不是媒体详情。
   const OG_CHART_SLUGS = new Set([
     'trending',
@@ -894,9 +1393,17 @@
   // `${slug}:${season}:${episode}` -> { title, overview } | null
   const ogEpisodeCache = new Map();
   const ogResolving = new Set();
+  // `${type}:${slug}` -> TMDB Chinese logo URL | null
+  const ogTmdbLogoCache = new Map();
+  const ogTmdbLogoResolving = new Set();
+  const ogTmdbLogoQueue = [];
+  let ogTmdbLogoActiveRequests = 0;
+  let tmdbLogoState = 'unknown'; // unknown | configured | missing
   let ogSaveTimer = null;
   // 一页榜单可能有四五十张卡片。限到 6 个并发，避免一次性打出一串请求被 CDN 限流。
   const OG_MAX_CONCURRENT_REQUESTS = 6;
+  // TMDB 每张 Logo 要先解析 Trakt ID，再请求图片，因此单独限制得更低。
+  const OG_TMDB_MAX_CONCURRENT_REQUESTS = 2;
   const ogRequestQueue = [];
   let ogActiveRequests = 0;
 
@@ -941,9 +1448,10 @@
 
   async function requestOgTranslations(path) {
     const fromBackground = await requestTranslations(path, OG_LOCALE);
-    // null = 桥接在但请求失败；undefined = 没有桥接（油猴已注入 __gmBridge 的情况下不会出现）。
-    if (fromBackground === null) return null;
-    if (fromBackground === undefined) return requestOgTranslationsInPage(path);
+    // undefined = 没有桥接（油猴已注入 __gmBridge 的情况下不会出现）；
+    // ok=false = 桥接在但请求失败。
+    if (fromBackground === undefined) return fetchTranslationListInPage(path);
+    if (!fromBackground || !fromBackground.ok) return null;
     return Array.isArray(fromBackground.translations) ? fromBackground.translations : [];
   }
 
@@ -969,8 +1477,62 @@
     }
   }
 
-  async function requestOgTranslationsInPage(path) {
-    return fetchTranslationListInPage(path);
+  async function requestOgTmdbLogo(mediaType, slug) {
+    const traktApiKey = await waitForApiKey();
+    if (!traktApiKey) return { ok: true, logoUrl: null };
+
+    const fromBridge = await requestTmdbLogoRaw(mediaType, slug, traktApiKey, OG_LOCALE);
+    if (fromBridge === undefined) {
+      return { ok: false, code: 'bridge-unavailable', retryable: false };
+    }
+    return fromBridge || { ok: false, retryable: true };
+  }
+
+  function drainOgTmdbQueue() {
+    while (
+      ogTmdbLogoActiveRequests < OG_TMDB_MAX_CONCURRENT_REQUESTS
+      && ogTmdbLogoQueue.length > 0
+      && tmdbLogoState !== 'missing'
+    ) {
+      const job = ogTmdbLogoQueue.shift();
+      ogTmdbLogoActiveRequests += 1;
+      requestOgTmdbLogo(job.mediaType, job.slug)
+        .then((result) => {
+          if (result && (result.code === 'missing-tmdb-key' || result.code === 'tmdb-logo-disabled')) {
+            tmdbLogoState = 'missing';
+            ogTmdbLogoCache.set(job.key, null);
+            ogTmdbLogoQueue.length = 0;
+            ogTmdbLogoResolving.clear();
+            return;
+          }
+          if (result && result.ok) {
+            tmdbLogoState = 'configured';
+            ogTmdbLogoCache.set(job.key, result.logoUrl || null);
+          } else if (result) {
+            // 明确失败（鉴权、限流、网络错误）先退回文字，避免扫描循环反复请求。
+            ogTmdbLogoCache.set(job.key, null);
+          }
+        })
+        .catch(() => { })
+        .finally(() => {
+          ogTmdbLogoResolving.delete(job.key);
+          ogTmdbLogoActiveRequests -= 1;
+          schedule();
+          drainOgTmdbQueue();
+        });
+    }
+  }
+
+  function ensureOgTmdbLogo(key) {
+    if (ogTmdbLogoCache.has(key)) return ogTmdbLogoCache.get(key);
+    if (ogTmdbLogoResolving.has(key)) return undefined;
+    if (tmdbLogoState === 'missing') return null;
+    const match = String(key || '').match(/^(movie|show):(.+)$/);
+    if (!match) return null;
+    ogTmdbLogoResolving.add(key);
+    ogTmdbLogoQueue.push({ key, mediaType: match[1], slug: match[2] });
+    drainOgTmdbQueue();
+    return undefined;
   }
 
   // OG 站是英文界面，固定要简体中文：精确地区 cn → 无地区通用条目，
@@ -991,62 +1553,45 @@
     };
   }
 
-  function ensureOgMedia(type, slug) {
-    const key = `${type}:${slug}`;
-    if (ogMediaCache.has(key)) return ogMediaCache.get(key);
+  function ensureOgTranslation(cache, key, path) {
+    if (cache.has(key)) return cache.get(key);
     if (ogResolving.has(key)) return undefined;
     ogResolving.add(key);
 
-    queueOgTranslations(`/${type}s/${encodeURIComponent(slug)}/translations/zh`)
+    queueOgTranslations(path)
       .then((list) => (list ? pickOgTranslation(list) : null))
       .catch(() => null)
       .then((value) => {
-        ogMediaCache.set(key, value);
+        cache.set(key, value);
         ogResolving.delete(key);
         scheduleOgCacheSave();
         schedule();
       });
     return undefined;
+  }
+
+  function ensureOgMedia(type, slug) {
+    return ensureOgTranslation(
+      ogMediaCache,
+      `${type}:${slug}`,
+      `/${type}s/${encodeURIComponent(slug)}/translations/zh`
+    );
   }
 
   function ensureOgSeason(slug, season) {
-    const key = `${slug}:${season}`;
-    if (ogSeasonCache.has(key)) return ogSeasonCache.get(key);
-    if (ogResolving.has(key)) return undefined;
-    ogResolving.add(key);
-
-    queueOgTranslations(
+    return ensureOgTranslation(
+      ogSeasonCache,
+      `${slug}:${season}`,
       `/shows/${encodeURIComponent(slug)}/seasons/${season}/translations/zh`
-    )
-      .then((list) => (list ? pickOgTranslation(list) : null))
-      .catch(() => null)
-      .then((value) => {
-        ogSeasonCache.set(key, value);
-        ogResolving.delete(key);
-        scheduleOgCacheSave();
-        schedule();
-      });
-    return undefined;
+    );
   }
 
   function ensureOgEpisode(slug, season, number) {
-    const key = `${slug}:${season}:${number}`;
-    if (ogEpisodeCache.has(key)) return ogEpisodeCache.get(key);
-    if (ogResolving.has(key)) return undefined;
-    ogResolving.add(key);
-
-    queueOgTranslations(
+    return ensureOgTranslation(
+      ogEpisodeCache,
+      `${slug}:${season}:${number}`,
       `/shows/${encodeURIComponent(slug)}/seasons/${season}/episodes/${number}/translations/zh`
-    )
-      .then((list) => (list ? pickOgTranslation(list) : null))
-      .catch(() => null)
-      .then((value) => {
-        ogEpisodeCache.set(key, value);
-        ogResolving.delete(key);
-        scheduleOgCacheSave();
-        schedule();
-      });
-    return undefined;
+    );
   }
 
   // 从链接里解析媒体（电影/剧）或单集；OG 站的链接都是站内相对路径。
@@ -1106,6 +1651,8 @@
   // 找到真正承载标题文字的元素：h1 自己；带年份的 h3 里则是 `a`；
   // 单集行 h3 里要跳过写着「1x01」的编号链接。
   function ogTitleTextElement(host) {
+    const wrappedText = host.querySelector(`.${OG_TEXT_WRAP_CLASS}`);
+    if (wrappedText) return wrappedText;
     if (ogDirectTextNode(host)) return host;
     const anchors = [...host.querySelectorAll('a[href]')];
     return anchors.find((anchor) => {
@@ -1158,6 +1705,97 @@
     return match ? `${match[1]}${value}${match[3]}` : value;
   }
 
+  function ogOriginalLogo(host) {
+    return host
+      ? host.querySelector(`img.trimmed-logo:not(.${OG_TMDB_LOGO_CLASS})`)
+      : null;
+  }
+
+  function removeOgTmdbLogo(host) {
+    if (!host) return;
+    host.querySelectorAll(`img.${OG_TMDB_LOGO_CLASS}`).forEach((image) => image.remove());
+    host.querySelectorAll(`img.${OG_LOGO_HIDDEN_CLASS}`).forEach((image) => {
+      image.classList.remove(OG_LOGO_HIDDEN_CLASS);
+    });
+    host.querySelectorAll(`.${OG_TITLE_CLASS}`).forEach((node) => {
+      node.classList.remove(OG_TITLE_HIDDEN_CLASS);
+    });
+    host.querySelectorAll(`.${OG_TEXT_WRAP_CLASS}`).forEach((node) => {
+      node.replaceWith(...node.childNodes);
+    });
+  }
+
+  function wrapOgTitleText(textElement) {
+    if (!textElement) return null;
+    if (textElement.classList && textElement.classList.contains(OG_TEXT_WRAP_CLASS)) {
+      textElement.classList.add(OG_TITLE_HIDDEN_CLASS);
+      return textElement;
+    }
+    const existing = textElement.querySelector(`:scope > .${OG_TEXT_WRAP_CLASS}`);
+    if (existing) {
+      existing.classList.add(OG_TITLE_HIDDEN_CLASS);
+      return existing;
+    }
+
+    const node = ogDirectTextNode(textElement);
+    if (!node) return null;
+    const wrapper = document.createElement('span');
+    wrapper.className = `${OG_TEXT_WRAP_CLASS} ${OG_TITLE_HIDDEN_CLASS}`;
+    node.parentNode.insertBefore(wrapper, node);
+    wrapper.appendChild(node);
+    return wrapper;
+  }
+
+  function applyOgTmdbLogo(host, key, localizedTitle) {
+    const originalLogo = ogOriginalLogo(host);
+    if (!localizedTitle || key.indexOf('episode:') === 0) return;
+    const textElement = originalLogo ? null : ogTitleTextElement(host);
+
+    const logoUrl = ensureOgTmdbLogo(key);
+    if (logoUrl === null) return;
+    if (logoUrl === undefined) {
+      // 请求中先保留中文文字；拿到中文 Logo 后下一轮扫描再替换。
+      return;
+    }
+
+    const wrappedText = originalLogo ? null : wrapOgTitleText(textElement);
+    const titleLink = originalLogo
+      ? originalLogo.closest('a[href]')
+      : (textElement && textElement.closest ? textElement.closest('a[href]') : null);
+    const parent = titleLink && host.contains(titleLink) ? titleLink : host;
+    const existingImages = [...host.querySelectorAll(`img.${OG_TMDB_LOGO_CLASS}`)];
+    let image = existingImages.shift() || null;
+    existingImages.forEach((node) => node.remove());
+    if (!image) {
+      image = document.createElement('img');
+      image.className = `trimmed-logo ${OG_TMDB_LOGO_CLASS}`;
+      if (wrappedText) wrappedText.insertAdjacentElement('afterend', image);
+      else parent.appendChild(image);
+    } else if (wrappedText && image.previousElementSibling !== wrappedText) {
+      wrappedText.insertAdjacentElement('afterend', image);
+    } else if (image.parentElement !== parent) {
+      parent.appendChild(image);
+    }
+    if (image.getAttribute('src') !== logoUrl) {
+      image.setAttribute('src', logoUrl);
+      image.setAttribute('loading', 'eager');
+      image.setAttribute('decoding', 'async');
+    }
+    image.classList.toggle('trakt-helper-og-tmdb-logo-text', !originalLogo);
+    if (image.getAttribute('alt') !== localizedTitle) image.setAttribute('alt', localizedTitle);
+    if (originalLogo) {
+      originalLogo.classList.add(OG_LOGO_HIDDEN_CLASS);
+    }
+    host.querySelectorAll(`.${OG_TITLE_CLASS}`).forEach((node) => {
+      node.classList.add(OG_TITLE_HIDDEN_CLASS);
+    });
+    image.onerror = () => {
+      if (host.dataset.traktOgKey !== key) return;
+      ogTmdbLogoCache.set(key, null);
+      removeOgTmdbLogo(host);
+    };
+  }
+
   // 把译名写进标题（文本或 logo 两种形态都支持）。
   // 没有译名 / 译名与原名相同时恢复英文，并清掉我们插入的节点。
   function ogApplyTitle(host, key, translation, options = {}) {
@@ -1167,6 +1805,7 @@
       host.dataset.traktOgKey = key;
       delete host.dataset.traktOgOriginal;
       host.querySelectorAll(`.${OG_TITLE_CLASS}`).forEach((node) => node.remove());
+      removeOgTmdbLogo(host);
       host.querySelectorAll(`img.${OG_LOGO_HIDDEN_CLASS}`).forEach((image) => {
         image.classList.remove(OG_LOGO_HIDDEN_CLASS);
       });
@@ -1177,7 +1816,7 @@
       }
     }
 
-    const logo = host.querySelector('img.trimmed-logo');
+    const logo = ogOriginalLogo(host);
     const textElement = ogTitleTextElement(host);
     const textNode = textElement ? ogDirectTextNode(textElement) : null;
     // 标题文字只取那一个文本节点：h1 后面还挂着年份 / 分级节点，
@@ -1205,6 +1844,7 @@
       }
       if (logo) logo.classList.remove(OG_LOGO_HIDDEN_CLASS);
       host.querySelectorAll(`.${OG_TITLE_CLASS}`).forEach((node) => node.remove());
+      removeOgTmdbLogo(host);
       removeOgOriginalLine(host);
       if (options.tooltip && host.dataset.traktOgTooltip === '1') {
         host.removeAttribute('title');
@@ -1236,6 +1876,9 @@
     } else {
       return;
     }
+
+    if (options.tmdbLogo) applyOgTmdbLogo(host, key, localizedTitle);
+    else if (host.querySelector(`img.${OG_TMDB_LOGO_CLASS}`)) removeOgTmdbLogo(host);
 
     if (options.bilingual && original) syncOgOriginalLine(host, original);
     else removeOgOriginalLine(host);
@@ -1339,7 +1982,7 @@
       titleElement,
       `${route.type}:${route.slug}`,
       data,
-      { bilingual: true }
+      { bilingual: true, tmdbLogo: true }
     );
     ogApplyOverview(overviewElement, data && data.overview);
     ogApplyOverview(taglineElement, data && data.tagline);
@@ -1358,7 +2001,12 @@
       const data = ensureOgMedia(entry.type, entry.slug);
       if (data === undefined) return;
 
-      ogApplyTitle(name, `${entry.type}:${entry.slug}`, data, { bilingual: true });
+      ogApplyTitle(
+        name,
+        `${entry.type}:${entry.slug}`,
+        data,
+        { bilingual: true, tmdbLogo: true }
+      );
       ogApplyOverview(section.querySelector('p.overview'), data && data.overview);
     });
   }
@@ -1370,7 +2018,7 @@
   // 一律不碰弹窗、评论区、导航里的小标题。
   const OG_CARD_EXCLUDED = 'dialog, [role="dialog"], .comments, .comment, header, nav, footer';
 
-  function ogApplyCardTitle(title, entry) {
+  function ogApplyCardTitle(title, entry, options = {}) {
     const isEpisode = entry.season != null && entry.number != null;
     const data = isEpisode
       ? ensureOgEpisode(entry.slug, entry.season, entry.number)
@@ -1380,7 +2028,7 @@
     const key = isEpisode
       ? `episode:${entry.slug}:${entry.season}:${entry.number}`
       : `${entry.type}:${entry.slug}`;
-    ogApplyTitle(title, key, data, { tooltip: true });
+    ogApplyTitle(title, key, data, { tooltip: true, tmdbLogo: !!options.tmdbLogo });
   }
 
   function scanOgCards() {
@@ -1390,7 +2038,12 @@
       const link = title.querySelector('a[href^="/shows/"], a[href^="/movies/"]');
       const entry = link ? ogEntryFromHref(link.getAttribute('href')) : null;
       if (!entry) return;
-      ogApplyCardTitle(title, entry);
+      // 仅在标题直接覆盖于海报/剧照之上的视觉卡片（fanart / spotlight / banner）上使用 TMDB Logo；
+      // poster-card 标题位于海报下方，保持清晰文字；hidden-title 交给 logo-mode 叠层 Logo 处理。
+      const isOverlaidCard = !!title.closest(
+        'article.fanart-card, article.spotlight, article.banner'
+      ) && !title.closest('.hidden-title');
+      ogApplyCardTitle(title, entry, { tmdbLogo: isOverlaidCard });
     });
 
     document.querySelectorAll('article.poster-card').forEach((card) => {
@@ -1691,6 +2344,74 @@
     });
   }
 
+  // Discover 页 Upcoming Premieres 等 `div.fanart.logo-mode` 卡片：
+  // Trakt 直接把 `<img class="logo">` 叠在剧照正中，并用 `.title-wrapper.hidden-title` 隐藏文字。
+  // 这里按用户设置的语言用 TMDB Logo 原位替换（保留原 `img.logo` 样式类，自然居中缩放），
+  // 未开启、未找到或加载失败时保持原站 Logo 不变。
+  function removeOgOverlayTmdbLogo(link) {
+    if (!link) return;
+    link.querySelectorAll(`img.${OG_TMDB_OVERLAY_LOGO_CLASS}`).forEach((img) => img.remove());
+    link.querySelectorAll(`img.logo.${OG_LOGO_HIDDEN_CLASS}`).forEach((img) => {
+      img.classList.remove(OG_LOGO_HIDDEN_CLASS);
+    });
+  }
+
+  function scanOgLogoModeCards() {
+    document.querySelectorAll('div.fanart.logo-mode a.image-link[href]').forEach((link) => {
+      const entry = ogEntryFromHref(link.getAttribute('href'));
+      if (!entry || entry.season != null) return;
+      const originalLogo = link.querySelector(`img.logo:not(.${OG_TMDB_OVERLAY_LOGO_CLASS})`);
+      if (!originalLogo) return;
+
+      const key = `${entry.type}:${entry.slug}`;
+      if (link.dataset.traktOgLogoKey !== key) {
+        link.dataset.traktOgLogoKey = key;
+        removeOgOverlayTmdbLogo(link);
+      }
+
+      const logoUrl = ensureOgTmdbLogo(key);
+      if (logoUrl === undefined) return;
+      if (!logoUrl) {
+        removeOgOverlayTmdbLogo(link);
+        return;
+      }
+
+      const preservedClasses = [...originalLogo.classList].filter(
+        (name) => name !== OG_LOGO_HIDDEN_CLASS && name !== OG_TMDB_OVERLAY_LOGO_CLASS
+      );
+      if (!preservedClasses.includes('logo')) preservedClasses.unshift('logo');
+      const overlayClassName = [...preservedClasses, OG_TMDB_OVERLAY_LOGO_CLASS].join(' ');
+
+      const existingImages = [...link.querySelectorAll(`img.${OG_TMDB_OVERLAY_LOGO_CLASS}`)];
+      let image = existingImages.shift() || null;
+      existingImages.forEach((node) => node.remove());
+      if (!image) {
+        image = document.createElement('img');
+        image.className = overlayClassName;
+        originalLogo.insertAdjacentElement('afterend', image);
+      } else {
+        if (image.className !== overlayClassName) image.className = overlayClassName;
+        if (image.previousElementSibling !== originalLogo) {
+          originalLogo.insertAdjacentElement('afterend', image);
+        }
+      }
+      if (image.getAttribute('src') !== logoUrl) {
+        image.setAttribute('src', logoUrl);
+        image.setAttribute('loading', 'eager');
+        image.setAttribute('decoding', 'async');
+      }
+      const cached = ogMediaCache.get(key);
+      const altText = (cached && cached.title) || originalLogo.getAttribute('alt') || '';
+      if (image.getAttribute('alt') !== altText) image.setAttribute('alt', altText);
+      originalLogo.classList.add(OG_LOGO_HIDDEN_CLASS);
+      image.onerror = () => {
+        if (link.dataset.traktOgLogoKey !== key) return;
+        ogTmdbLogoCache.set(key, null);
+        removeOgOverlayTmdbLogo(link);
+      };
+    });
+  }
+
   function scanOg() {
     // 清理脱离标题的旧原名行（Svelte 重渲染时可能留下孤儿节点）。
     document.querySelectorAll(`.${OG_ORIGINAL_CLASS}`).forEach((line) => {
@@ -1705,6 +2426,7 @@
     scanOgInlineTitles();
     scanOgProfileAndProgress();
     scanOgCards();
+    scanOgLogoModeCards();
     scanOgEpisodeRows();
   }
 
@@ -2050,26 +2772,10 @@
     try {
       const apiKey = await waitForApiKey();
       if (!apiKey) return;
-      const token = activeAuthToken();
-      await waitForApiCooldown();
-
-      const request = (authToken) => {
-        const headers = {
-          'trakt-api-key': apiKey,
-          'trakt-api-version': API_VERSION,
-          'accept': 'application/json'
-        };
-        if (authToken) headers.authorization = `Bearer ${authToken}`;
-        return (window.fetch || fetch)(`https://api.trakt.tv/${type}s/${id}/translations/zh`, { headers });
-      };
-
-      let res = await request(token);
-      if (res.status === 401 && token) res = await request('');
+      const res = await traktApiFetchWithAuthFallback(`/${type}s/${id}/translations/zh`, apiKey);
       if (res.status === 429) {
         // 限流时不要缓存成「没有译名」，冷却结束后还能重试。
-        noteApiRateLimit(res.headers && typeof res.headers.get === 'function'
-          ? res.headers.get('retry-after')
-          : '');
+        noteApiRateLimit(responseRetryAfter(res));
         return;
       }
       if (!res.ok) {
@@ -2135,7 +2841,6 @@
     if (quoted) title = quoted[1].trim();
 
     title = title
-      //.replace(/^\s*\d+(?:\.\d+)?\s*/, '')
       .replace(/\s*(?:海报|poster|图片|image)\s*$/i, '')
       .replace(/\s*(?:在 Trakt 中播放|在 Trakt 中打开).*$/i, '')
       .replace(/^['“\"]|['”\"]$/g, '')
@@ -2550,29 +3255,13 @@
     attemptedEpisodeSeasons.add(seasonKey);
 
     try {
-      const token = activeAuthToken();
-      await waitForApiCooldown();
-
-      const request = (authToken) => {
-        const headers = {
-          'trakt-api-key': apiKey,
-          'trakt-api-version': API_VERSION,
-          'accept': 'application/json'
-        };
-        if (authToken) headers.authorization = `Bearer ${authToken}`;
-        return (window.fetch || fetch)(
-          `https://api.trakt.tv/shows/${encodeURIComponent(slug)}/seasons/${season}/episodes?translations=zh`,
-          { headers }
-        );
-      };
-
-      let res = await request(token);
-      if (res.status === 401 && token) res = await request('');
+      const res = await traktApiFetchWithAuthFallback(
+        `/shows/${encodeURIComponent(slug)}/seasons/${season}/episodes?translations=zh`,
+        apiKey
+      );
       if (res.status === 429) {
         attemptedEpisodeSeasons.delete(seasonKey);
-        noteApiRateLimit(res.headers && typeof res.headers.get === 'function'
-          ? res.headers.get('retry-after')
-          : '');
+        noteApiRateLimit(responseRetryAfter(res));
         return;
       }
       if (res.ok) {
@@ -2598,14 +3287,19 @@
   }
 
   function scan() {
+    // 新版 TV Time 网页和 OG Redux 各自是独立 DOM，按站点分流避免跨站空扫。
+    if (isTvTimeApp()) {
+      scanTvTime();
+      return;
+    }
+    if (isOgRedux()) {
+      scanOg();
+      return;
+    }
     document.querySelectorAll('.trakt-now-playing-container .trakt-helper-poster-title').forEach((element) => {
       element.remove();
     });
     localizeNowPlaying();
-    // 新版 TV Time 网页是另一套 DOM（article.media-row），单独走一遍。
-    if (isTvTimeApp()) scanTvTime();
-    // OG Redux（og.trakt.tv）是经典界面的重制版，又是一套 DOM。
-    if (isOgRedux()) scanOg();
     document.querySelectorAll(CARD_SELECTOR).forEach((card) => {
       scanCard(card);
     });
@@ -2632,7 +3326,6 @@
       return true;
     });
 
-    card.classList.toggle('trakt-helper-cover-badge-card', !!centeredBottomOverlay);
     if (centeredBottomOverlay) centeredBottomOverlay.classList.add('trakt-helper-cover-badge');
   }
 
@@ -2644,8 +3337,9 @@
     }, 50);
   }
 
-  loadStoredCache();
-  loadOgCache();
+  if (isTvTimeApp()) loadTvTimeCache();
+  else if (isOgRedux()) loadOgCache();
+  else loadStoredCache();
   interceptFetch();
   interceptXhrApiKey();
 
@@ -2689,4 +3383,14 @@
   start();
   window.addEventListener('load', scan, { once: true });
   window.addEventListener('popstate', schedule);
+  if (isTvTimeApp()) {
+    const onTvTimeScroll = () => {
+      if (tvTimeScrollTimer !== null) return;
+      tvTimeScrollTimer = setTimeout(() => {
+        tvTimeScrollTimer = null;
+        schedule();
+      }, 150);
+    };
+    document.addEventListener('scroll', onTvTimeScroll, { passive: true, capture: true });
+  }
 })();

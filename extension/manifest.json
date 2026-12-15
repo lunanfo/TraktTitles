@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Trakt Titles",
-  "version": "1.4.7",
+  "version": "1.4.8",
   "description": "Restores missing titles on poster-only Trakt cards, keeps official bilingual titles on smart lists, search and discover pages, localizes show and episode titles on tvtime.trakt.tv, and translates titles and overviews on og.trakt.tv.",
   "homepage_url": "https://github.com/lunanfo/TraktTitles",
   "icons": {
@@ -52,7 +52,16 @@
   "background": {
     "service_worker": "background.js"
   },
+  "permissions": [
+    "storage"
+  ],
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
   "host_permissions": [
-    "https://api.trakt.tv/*"
+    "https://api.trakt.tv/*",
+    "https://api.themoviedb.org/*",
+    "https://image.tmdb.org/*"
   ]
 }

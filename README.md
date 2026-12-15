@@ -1,6 +1,6 @@
 # Trakt Titles
 
-[![Version](https://img.shields.io/badge/version-1.4.7-blue?style=flat-square)](https://github.com/lunanfo/TraktTitles)
+[![Version](https://img.shields.io/badge/version-1.4.8-blue?style=flat-square)](https://github.com/lunanfo/TraktTitles)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
 [![Install Tampermonkey](https://img.shields.io/badge/Install-Tampermonkey-red?style=flat-square&logo=tampermonkey)](https://github.com/lunanfo/TraktTitles/raw/main/userscript/TraktTitles.user.js)
 
@@ -15,7 +15,7 @@ Trakt 网页端在部分视图下仅展示海报而隐藏剧名，且部分页�
 | 支持站点 | 覆盖场景 | 主要增强 |
 | --- | --- | --- |
 | **[app.trakt.tv](https://app.trakt.tv)** | 首页、推荐、日历、列表、搜索、智能列表、发现页、正在播放浮层 | 补全纯海报卡片缺失的剧名；对齐海报底部浮层徽标（如「新」）；为智能列表、搜索页、发现页与正在播放浮层补全中文剧名及单集标题 |
-| **[tvtime.trakt.tv](https://tvtime.trakt.tv)** | 片单、流行榜、发现页焦点位、剧集详情与相似推荐 | 自动跟随 Trakt 账号语言设置，本地化剧名与单集名称，并保留英文原名副行 |
+| **[tvtime.trakt.tv](https://tvtime.trakt.tv)** | 剧集/电影待看清单与观看历史、即将播出侧栏与日历、发现页焦点位与搜索、个人资料（最近观看/动态/进度）、剧集详情分集列表 | 自动跟随 Trakt 账号语言设置，本地化剧名、单集名与卡片简介，并保留英文原名副行或悬停提示；支持视口优先队列、限流退避与会话缓存 |
 | **[og.trakt.tv](https://og.trakt.tv)** | 榜单、发现页、详情页、季集列表、Dashboard（日程 / Up Next / Watching Now）、个人主页 Stats、观看历史、观看进度 | 全站剧名、电影名、单集名、简介与宣传语简体中文化；详情页与焦点位双语展示，普通卡片悬停显示英文原名 |
 
 ### 核心特点
@@ -78,6 +78,8 @@ TraktTitles/
 │   ├── styles.css          # 标题与双语副行样式
 │   ├── bridge.js           # 页面与扩展后台通信桥接
 │   ├── background.js       # 扩展后台服务（Service Worker）
+│   ├── options.html        # TMDB API Key 设置页
+│   ├── options.js          # 设置页交互逻辑
 │   └── icons/              # 扩展图标资源
 ├── userscript/             # 自动构建生成的油猴脚本产物
 │   └── TraktTitles.user.js
@@ -85,7 +87,9 @@ TraktTitles/
 │   └── build-userscript.js
 └── tests/                  # 自动化测试（基于 JSDOM）
     ├── injection.test.js
-    └── bridge.test.js
+    ├── bridge.test.js
+    ├── background.test.js
+    └── userscript-settings.test.js
 ```
 
 ---
@@ -107,6 +111,16 @@ npm test
 
 > [!IMPORTANT]
 > `userscript/TraktTitles.user.js` 为构建产物，请勿直接手动编辑。所有功能与样式改动请在 `extension/` 目录下完成，并执行 `npm run build` 同步生成。
+
+### 实验功能：TMDB 中文 Logo
+
+脚本会先通过 Trakt ID 找到对应的 TMDB ID，再按所选语言请求 TMDB 图片接口中的 Logo。榜单、Discover 轮播和详情页无论是英文 Logo 还是普通文字标题，找到匹配 Logo 时都会替换显示；没有匹配 Logo、命中失败或未配置 API Key 时，继续显示中文文字标题。
+
+浏览器扩展：打开 `chrome://extensions/`，在 Trakt Titles 下点击「扩展程序选项」，填入 TMDB v3 API Key 或 v4 Read Access Token。也可以直接点击扩展工具栏图标。
+
+油猴脚本：在 Trakt 页面的 Tampermonkey 菜单中选择「TMDB Logo 设置…」，可在弹窗内填写 API Key、启用或关闭 Logo 替换，并选择 Logo 语言；保存后脚本会自动刷新。
+
+扩展使用 `chrome.storage.local`，油猴脚本使用 `GM_setValue`。两种方式都不会把 Key 硬编码进脚本，也不会把 Key 发送到 Trakt 页面。请勿提交或公开分享 API Key。
 
 ---
 
